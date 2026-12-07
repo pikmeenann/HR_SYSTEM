@@ -5,6 +5,7 @@ workers_dev = false
 
 [env.staging]
 name = "hr-for-all-staging"
+workers_dev = true
 
 [env.staging.vars]
 HR_ENVIRONMENT = "staging"
