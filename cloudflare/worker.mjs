@@ -23,7 +23,7 @@ async function readMyEmployee(request, env) {
 
   const verified = await globalThis.fetch('https://api.line.me/oauth2/v2.1/verify', {
     method: 'POST',
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(8000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ id_token: token, client_id: channelId }).toString(),
