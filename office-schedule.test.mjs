@@ -4,9 +4,15 @@ import { defaultOfficeShift } from './office-schedule.mjs';
 
 test('proposes an office shift on a normal Monday and Saturday', () => {
   for (const workDate of ['2026-12-07', '2026-12-12']) {
-    assert.deepEqual(defaultOfficeShift(workDate), {
-      workDate, startTime: '07:30', endTime: '16:30',
+    const shift = defaultOfficeShift(workDate);
+    assert.deepEqual(shift, {
+      workDate, startTime: '07:30', endTime: '16:30', breakMinutes: 60,
     });
+    const toMinutes = (time) => {
+      const [hours, minutes] = time.split(':').map(Number);
+      return hours * 60 + minutes;
+    };
+    assert.equal(toMinutes(shift.endTime) - toMinutes(shift.startTime) - shift.breakMinutes, 480);
   }
 });
 
