@@ -16,17 +16,22 @@ async function databaseIsReady(env) {
 async function readMyEmployee(request, env) {
   const token = /^Bearer ([^\s,]{1,8192})$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
   if (!token) return response({ error: 'line_login_required' }, 401);
-  if (!/^\d+$/.test(env.LINE_LOGIN_CHANNEL_ID ?? '') || !await databaseIsReady(env)) {
-    return response({ error: 'service_unavailable' }, 503);
+  const channelId = String(env.LINE_LOGIN_CHANNEL_ID ?? '').trim();
+  if (!/^\d+$/.test(channelId) || !await databaseIsReady(env)) {
+    return response({ error: 'line_configuration_unavailable' }, 503);
   }
 
-  const verified = await fetch('https://api.line.me/oauth2/v2.1/verify', {
+  const verified = await globalThis.fetch('https://api.line.me/oauth2/v2.1/verify', {
     method: 'POST',
     redirect: 'error',
     signal: AbortSignal.timeout(8000),
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ id_token: token, client_id: env.LINE_LOGIN_CHANNEL_ID }).toString(),
+    body: new URLSearchParams({ id_token: token, client_id: channelId }).toString(),
+  }).catch(error => {
+    console.warn('LINE verification network failure', { type: error?.name });
+    return null;
   });
+  if (!verified) return response({ error: 'line_verification_unavailable' }, 503);
   if (verified.status === 400 || verified.status === 401) {
     return response({ error: 'line_login_required' }, 401);
   }
@@ -37,7 +42,7 @@ async function readMyEmployee(request, env) {
 
   const identity = await verified.json();
   if (typeof identity.sub !== 'string' || !identity.sub ||
-      identity.aud !== env.LINE_LOGIN_CHANNEL_ID || identity.iss !== 'https://access.line.me' ||
+      identity.aud !== channelId || identity.iss !== 'https://access.line.me' ||
       !Number.isFinite(identity.exp) || identity.exp <= Date.now() / 1000) {
     return response({ error: 'line_login_required' }, 401);
   }
