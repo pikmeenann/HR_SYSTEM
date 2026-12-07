@@ -105,29 +105,70 @@ function liffPage(env) {
   }
   return new Response(`<!doctype html>
 <html lang="th">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HR for All | ระบบทดสอบ</title>
+<style>
+  :root { color-scheme: light; font: 16px/1.6 system-ui, "Leelawadee UI", sans-serif; color: #223d2b; background: #fff8eb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: linear-gradient(150deg, #eef6e6 0%, #fff8eb 70%); min-height: 100vh; }
+  main { max-width: 520px; margin: auto; padding: 24px 16px 40px; }
+  .brand { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+  .brand strong { font-size: 1.125rem; }
+  .brand span { color: #516450; font-size: .875rem; }
+  .hero { padding: 22px; border-radius: 24px; background: #dfedc8; border: 1px solid #cddeb6; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
+  h2 { font-size: 1.25rem; }
+  .hero p { margin-top: 8px; }
+  .card { background: #fff; border: 1px solid #dce6d5; border-radius: 22px; padding: 18px; margin-top: 14px; box-shadow: 0 8px 24px #273d2410; }
+  .hint { color: #516450; margin: 4px 0 14px; }
+  button, input { min-height: 48px; font: inherit; border-radius: 14px; }
+  button { width: 100%; border: 1px solid transparent; padding: 10px 14px; background: #2c623b; color: white; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: .65; cursor: wait; }
+  :focus-visible { outline: 3px solid #235d4b; outline-offset: 3px; }
+  .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr)); gap: 10px; }
+  .checkout { background: #ffe0a7; color: #55351d; border-color: #f3ce90; }
+  #status:not(:empty) { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: #eef6e8; overflow-wrap: anywhere; }
+  #pair input { display: block; width: 100%; margin: 6px 0 10px; border: 1px solid #9caf99; padding: 8px 10px; }
+</style>
+</head>
+<body>
 <main>
-  <h1>HR for All</h1>
-  <p>ระบบทดสอบการเข้าสู่ระบบผ่าน LINE</p>
-  <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
-  <p id="status" role="status"></p>
-  <section id="test-attendance" hidden>
-    <h2>ลงเวลาจำลอง</h2>
-    <p>บันทึกในระบบทดสอบโดยใช้ข้อมูลจำลอง</p>
-    <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
-    <button type="button" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
+  <div class="brand"><strong>HR for All</strong><span>ระบบทดสอบ</span></div>
+  <header class="hero">
+    <h1 id="greeting">สวัสดีทีมของเรา ☀️</h1>
+    <p>ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
+  </header>
+  <section class="card" aria-label="บัญชีและสถานะ">
+    <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
+    <p id="status" role="status"></p>
   </section>
-  <form id="pair" hidden><label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label> <button type="submit">ผูกบัญชี</button></form>
+  <section class="card" id="test-attendance" hidden>
+    <h2>ลงเวลาจำลอง</h2>
+    <p class="hint">รายการจะบันทึกในฐานทดสอบ</p>
+    <div class="actions">
+      <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
+      <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
+    </div>
+  </section>
+  <form class="card" id="pair" hidden>
+    <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
+    <button type="submit">ผูกบัญชี</button>
+  </form>
 </main>
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
 const button = document.getElementById('sign-in');
 const status = document.getElementById('status');
+const greeting = document.getElementById('greeting');
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
+function greetEmployee(employee) {
+  greeting.textContent = employee.payroll_group === 'office' ? 'สวัสดีทีมออฟฟิศ ☀️' : 'สวัสดีทีมหน้าร้าน ☀️';
+}
 attendance.addEventListener('click', async event => {
   const action = event.target.dataset.testAction;
   if (!action) return;
@@ -170,6 +211,8 @@ pair.addEventListener('submit', async event => {
       body: pair.elements.code.value.trim(),
     });
     if (result.ok) {
+      const { employee } = await result.json();
+      greetEmployee(employee);
       pair.reset();
       pair.hidden = true;
       attendance.hidden = false;
@@ -197,6 +240,7 @@ button.addEventListener('click', async () => {
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) {
       const { employee } = await result.json();
+      greetEmployee(employee);
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
@@ -214,6 +258,7 @@ button.addEventListener('click', async () => {
   }
 });
 </script>
+</body>
 </html>`, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
 }
 
