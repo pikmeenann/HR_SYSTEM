@@ -1,13 +1,16 @@
-name = "noot-hr"
+name = "hr-for-all"
 main = "worker.mjs"
 compatibility_date = "2026-12-07"
 workers_dev = false
+
+[env.staging]
+name = "hr-for-all-staging"
 
 [env.staging.vars]
 HR_ENVIRONMENT = "staging"
 
 [[env.staging.d1_databases]]
 binding = "HR_DB"
-database_name = "noot-hr-staging"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_name = "hr-for-all-staging"
+database_id = "a001d691-0118-4ef1-9c58-a955caf5288a"
 migrations_dir = "migrations"
