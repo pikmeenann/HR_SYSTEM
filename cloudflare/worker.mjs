@@ -23,13 +23,17 @@ async function readMyEmployee(request, env) {
   const verified = await fetch('https://api.line.me/oauth2/v2.1/verify', {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.timeout(5000),
-    body: new URLSearchParams({ id_token: token, client_id: env.LINE_LOGIN_CHANNEL_ID }),
+    signal: AbortSignal.timeout(8000),
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ id_token: token, client_id: env.LINE_LOGIN_CHANNEL_ID }).toString(),
   });
   if (verified.status === 400 || verified.status === 401) {
     return response({ error: 'line_login_required' }, 401);
   }
-  if (!verified.ok) return response({ error: 'service_unavailable' }, 503);
+  if (!verified.ok) {
+    console.warn('LINE verification unavailable', { status: verified.status });
+    return response({ error: 'line_verification_unavailable' }, 503);
+  }
 
   const identity = await verified.json();
   if (typeof identity.sub !== 'string' || !identity.sub ||
@@ -78,7 +82,8 @@ button.addEventListener('click', async () => {
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
     else if (result.status === 403) status.textContent = 'ยืนยัน LINE แล้ว แต่บัญชีนี้ยังไม่มีสิทธิ์ในระบบทดสอบ';
-    else status.textContent = 'ยังตรวจบัญชีไม่สำเร็จ กรุณาลองอีกครั้ง';
+    else if (result.status === 401) status.textContent = 'LINE ไม่ยืนยันเซสชันนี้ กรุณาปิดหน้าแล้วเปิดจากลิงก์ทดสอบอีกครั้ง';
+    else status.textContent = 'ระบบตรวจบัญชี LINE ไม่พร้อมชั่วคราว (503)';
   } catch {
     status.textContent = 'เปิดผ่านลิงก์ LIFF ทดสอบแล้วลองอีกครั้ง';
   } finally {
@@ -101,7 +106,8 @@ export default {
       if (path === '/api/me') return await readMyEmployee(request, env);
       const ready = await databaseIsReady(env);
       return response({ ready }, ready ? 200 : 503);
-    } catch {
+    } catch (error) {
+      console.warn('HR request failed', { path, type: error?.name });
       if (path === '/healthz') return response({ ready: false }, 503);
       return response({ error: 'service_unavailable' }, 503);
     }

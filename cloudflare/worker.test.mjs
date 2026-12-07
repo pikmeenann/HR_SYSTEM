@@ -39,8 +39,10 @@ test('LINE identity determines the employee and a requested employee code is ign
   let identity = { sub: 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60 };
   const verify = t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://api.line.me/oauth2/v2.1/verify');
-    assert.equal(options.body.get('client_id'), '1234');
-    assert.equal(options.body.get('id_token'), 'test-token');
+    assert.equal(options.headers['Content-Type'], 'application/x-www-form-urlencoded');
+    const fields = new URLSearchParams(options.body);
+    assert.equal(fields.get('client_id'), '1234');
+    assert.equal(fields.get('id_token'), 'test-token');
     return Response.json(identity);
   });
   const url = 'https://hr.example/api/me?employee_code=OTHER';
