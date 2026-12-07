@@ -130,6 +130,7 @@ function liffPage(env) {
   :focus-visible { outline: 3px solid #235d4b; outline-offset: 3px; }
   .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr)); gap: 10px; }
   .checkout { background: #ffe0a7; color: #55351d; border-color: #f3ce90; }
+  #renew-session { margin-top: 10px; }
   #status:not(:empty) { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: #eef6e8; overflow-wrap: anywhere; }
   #pair input { display: block; width: 100%; margin: 6px 0 10px; border: 1px solid #9caf99; padding: 8px 10px; }
 </style>
@@ -144,6 +145,7 @@ function liffPage(env) {
   <section class="card" aria-label="บัญชีและสถานะ">
     <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
     <p id="status" role="status"></p>
+    <button id="renew-session" type="button" hidden>เข้าสู่ระบบ LINE ใหม่</button>
   </section>
   <section class="card" id="test-attendance" hidden>
     <h2>ลงเวลาจำลอง</h2>
@@ -163,6 +165,15 @@ function liffPage(env) {
 const button = document.getElementById('sign-in');
 const status = document.getElementById('status');
 const greeting = document.getElementById('greeting');
+const renew = document.getElementById('renew-session');
+renew.addEventListener('click', () => {
+  try {
+    liff.logout();
+    liff.login({ redirectUri: window.location.origin + '/liff/' });
+  } catch {
+    status.textContent = 'เริ่มเซสชันใหม่ไม่ได้ กรุณาเปิดจากลิงก์ LIFF ทดสอบ';
+  }
+});
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
@@ -228,6 +239,7 @@ pair.addEventListener('submit', async event => {
 });
 button.addEventListener('click', async () => {
   button.disabled = true;
+  renew.hidden = true;
   status.textContent = 'กำลังตรวจบัญชี…';
   try {
     await liff.init({ liffId: ${JSON.stringify(env.HR_LIFF_ID)} });
@@ -249,7 +261,12 @@ button.addEventListener('click', async () => {
       status.textContent = 'ยืนยัน LINE แล้ว กรุณาใส่รหัสผูกบัญชีทดสอบ';
       pair.hidden = false;
     }
-    else if (result.status === 401) status.textContent = 'LINE ไม่ยืนยันเซสชันนี้ กรุณาปิดหน้าแล้วเปิดจากลิงก์ทดสอบอีกครั้ง';
+    else if (result.status === 401) {
+      renew.hidden = liff.isInClient();
+      status.textContent = renew.hidden
+        ? 'LINE ไม่ยืนยันเซสชันนี้ กรุณาปิดหน้าแล้วเปิดจากลิงก์ทดสอบอีกครั้ง'
+        : 'LINE ไม่ยืนยันเซสชันนี้ กดเข้าสู่ระบบ LINE ใหม่เพื่อเริ่มเซสชันใหม่';
+    }
     else status.textContent = 'ระบบตรวจบัญชี LINE ไม่พร้อมชั่วคราว (503)';
   } catch {
     status.textContent = 'เปิดผ่านลิงก์ LIFF ทดสอบแล้วลองอีกครั้ง';
