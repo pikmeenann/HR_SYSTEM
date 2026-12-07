@@ -45,9 +45,54 @@ async function readMyEmployee(request, env) {
   return response({ employee });
 }
 
+function liffPage(env) {
+  if (env.HR_ENVIRONMENT !== 'staging' || !/^\d+-[A-Za-z0-9]+$/.test(env.HR_LIFF_ID ?? '')) {
+    return new Response(null, { status: 404 });
+  }
+  return new Response(`<!doctype html>
+<html lang="th">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HR for All | ระบบทดสอบ</title>
+<main>
+  <h1>HR for All</h1>
+  <p>ระบบทดสอบการเข้าสู่ระบบผ่าน LINE</p>
+  <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
+  <p id="status" role="status"></p>
+</main>
+<script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+<script>
+const button = document.getElementById('sign-in');
+const status = document.getElementById('status');
+button.addEventListener('click', async () => {
+  button.disabled = true;
+  status.textContent = 'กำลังตรวจบัญชี…';
+  try {
+    await liff.init({ liffId: ${JSON.stringify(env.HR_LIFF_ID)} });
+    if (!liff.isLoggedIn()) {
+      liff.login();
+      return;
+    }
+    const token = liff.getIDToken();
+    if (!token) throw new Error('LINE ID token missing');
+    const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
+    if (result.ok) status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
+    else if (result.status === 403) status.textContent = 'ยืนยัน LINE แล้ว แต่บัญชีนี้ยังไม่มีสิทธิ์ในระบบทดสอบ';
+    else status.textContent = 'ยังตรวจบัญชีไม่สำเร็จ กรุณาลองอีกครั้ง';
+  } catch {
+    status.textContent = 'เปิดผ่านลิงก์ LIFF ทดสอบแล้วลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+});
+</script>
+</html>`, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+}
+
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (request.method === 'GET' && path === '/liff/') return liffPage(env);
     if (request.method !== 'GET' || !['/healthz', '/api/me'].includes(path)) {
       return new Response(null, { status: 404 });
     }

@@ -9,6 +9,8 @@ workers_dev = true
 
 [env.staging.vars]
 HR_ENVIRONMENT = "staging"
+LINE_LOGIN_CHANNEL_ID = "2010317944"
+HR_LIFF_ID = "2010317944-dVbBVwTA"
 
 [[env.staging.d1_databases]]
 binding = "HR_DB"

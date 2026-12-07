@@ -59,3 +59,13 @@ test('LINE identity determines the employee and a requested employee code is ign
   assert.equal((await worker.fetch(request, env)).status, 401);
   assert.deepEqual(matchedIds, ['mock-line', 'unregistered']);
 });
+
+test('the LIFF sign-in page is only enabled for the configured staging app', async () => {
+  const request = new Request('https://hr.example/liff/');
+  const config = { HR_ENVIRONMENT: 'staging', HR_LIFF_ID: '1234-test' };
+  const page = await worker.fetch(request, config);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /liffId: "1234-test"/);
+  assert.equal((await worker.fetch(request, { ...config, HR_ENVIRONMENT: 'production' })).status, 404);
+  assert.equal((await worker.fetch(request, { ...config, HR_LIFF_ID: '</script>' })).status, 404);
+});
