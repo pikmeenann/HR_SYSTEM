@@ -13,7 +13,7 @@ async function databaseIsReady(env) {
   return row?.name === env.HR_ENVIRONMENT;
 }
 
-async function readMyEmployee(request, env, pair = false) {
+async function readMyEmployee(request, env, operation) {
   const token = /^Bearer ([^\s,]{1,8192})$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
   if (!token) return response({ error: 'line_login_required' }, 401);
   const channelId = String(env.LINE_LOGIN_CHANNEL_ID ?? '').trim();
@@ -47,7 +47,7 @@ async function readMyEmployee(request, env, pair = false) {
     return response({ error: 'line_login_required' }, 401);
   }
 
-  if (pair) {
+  if (operation === 'pair') {
     const length = Number(request.headers.get('Content-Length'));
     if (length > 256) return response({ error: 'invalid_invite' }, 400);
     const raw = await request.text();
@@ -65,7 +65,38 @@ async function readMyEmployee(request, env, pair = false) {
     'SELECT employee_code, payroll_group, role, home_branch_id FROM employees WHERE line_user_id = ? AND active = 1'
   ).bind(identity.sub).first();
   if (!employee) return response({ error: 'employee_access_required' }, 403);
+  if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
   return response({ employee });
+}
+
+async function recordTestAttendance(request, db, employee) {
+  if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-') ||
+      !employee.home_branch_id.startsWith('TEST-')) {
+    return response({ error: 'test_employee_required' }, 403);
+  }
+
+  const match = /^(CHECK_IN|CHECK_OUT) ([a-f0-9-]{36})$/.exec(await request.text());
+  if (!match) return response({ error: 'invalid_attendance_request' }, 400);
+  const [, action, key] = match;
+  const now = new Date();
+  const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(now).map(({ type, value }) => [type, value]));
+  const workDate = [dateParts.year, dateParts.month, dateParts.day].join('-');
+
+  await db.prepare(
+    "INSERT INTO attendance_events (event_id, employee_code, idempotency_key, action, work_date, recorded_at, branch_id) " +
+    "SELECT ?, ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT action FROM attendance_events WHERE employee_code = ? " +
+    "AND work_date = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1), '') = ? " +
+    "ON CONFLICT (employee_code, idempotency_key) DO NOTHING"
+  ).bind(crypto.randomUUID(), employee.employee_code, key, action, workDate, now.toISOString(),
+    employee.home_branch_id, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN').run();
+
+  const event = await db.prepare(
+    'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
+  ).bind(employee.employee_code, key).first();
+  if (!event || event.action !== action) return response({ error: 'attendance_conflict' }, 409);
+  return response({ event });
 }
 
 function liffPage(env) {
@@ -82,6 +113,12 @@ function liffPage(env) {
   <p>ระบบทดสอบการเข้าสู่ระบบผ่าน LINE</p>
   <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
   <p id="status" role="status"></p>
+  <section id="test-attendance" hidden>
+    <h2>ลงเวลาจำลอง</h2>
+    <p>บันทึกในระบบทดสอบโดยใช้ข้อมูลจำลอง</p>
+    <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
+    <button type="button" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
+  </section>
   <form id="pair" hidden><label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label> <button type="submit">ผูกบัญชี</button></form>
 </main>
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
@@ -89,6 +126,39 @@ function liffPage(env) {
 const button = document.getElementById('sign-in');
 const status = document.getElementById('status');
 const pair = document.getElementById('pair');
+const attendance = document.getElementById('test-attendance');
+const pending = new Map();
+attendance.addEventListener('click', async event => {
+  const action = event.target.dataset.testAction;
+  if (!action) return;
+  const buttons = attendance.querySelectorAll('button');
+  buttons.forEach(item => { item.disabled = true; });
+  const key = pending.get(action) || crypto.randomUUID();
+  pending.set(action, key);
+  status.textContent = 'กำลังบันทึก…';
+  try {
+    const result = await fetch('/api/staging/attendance', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'text/plain' },
+      body: action + ' ' + key,
+    });
+    if (result.ok) {
+      const { event: saved } = await result.json();
+      pending.delete(action);
+      const time = new Date(saved.recorded_at).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
+      status.textContent = (action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์') + 'จำลองสำเร็จ ' + time;
+    } else if (result.status === 409) {
+      pending.delete(action);
+      status.textContent = 'บันทึกไม่ได้ กรุณาเช็กอินก่อนเช็กเอาต์ หรือรายการนี้บันทึกไปแล้ว';
+    } else {
+      status.textContent = 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
+    }
+  } catch {
+    status.textContent = 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    buttons.forEach(item => { item.disabled = false; });
+  }
+});
 pair.addEventListener('submit', async event => {
   event.preventDefault();
   const submit = pair.querySelector('button');
@@ -102,6 +172,7 @@ pair.addEventListener('submit', async event => {
     if (result.ok) {
       pair.reset();
       pair.hidden = true;
+      attendance.hidden = false;
       status.textContent = 'ผูกบัญชีพนักงานจำลองสำเร็จ';
     } else {
       status.textContent = 'ผูกบัญชีไม่สำเร็จ กรุณาตรวจรหัสหรือขอรหัสใหม่';
@@ -124,7 +195,12 @@ button.addEventListener('click', async () => {
     const token = liff.getIDToken();
     if (!token) throw new Error('LINE ID token missing');
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
-    if (result.ok) status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
+    if (result.ok) {
+      const { employee } = await result.json();
+      attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
+        employee.role !== 'STAFF';
+      status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
+    }
     else if (result.status === 403) {
       status.textContent = 'ยืนยัน LINE แล้ว กรุณาใส่รหัสผูกบัญชีทดสอบ';
       pair.hidden = false;
@@ -145,13 +221,15 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
-    const pair = request.method === 'POST' && path === '/api/staging/pair' && env.HR_ENVIRONMENT === 'staging';
-    if (!pair && (request.method !== 'GET' || !['/healthz', '/api/me'].includes(path))) {
+    const operation = (request.method === 'POST' && env.HR_ENVIRONMENT === 'staging')
+      ? new Map([['/api/staging/pair', 'pair'], ['/api/staging/attendance', 'attendance']]).get(path)
+      : undefined;
+    if (!operation && (request.method !== 'GET' || !['/healthz', '/api/me'].includes(path))) {
       return new Response(null, { status: 404 });
     }
 
     try {
-      if (pair || path === '/api/me') return await readMyEmployee(request, env, pair);
+      if (operation || path === '/api/me') return await readMyEmployee(request, env, operation);
       const ready = await databaseIsReady(env);
       return response({ ready }, ready ? 200 : 503);
     } catch (error) {
