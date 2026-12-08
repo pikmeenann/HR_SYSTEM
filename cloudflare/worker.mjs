@@ -131,20 +131,40 @@ async function recordTestAttendance(request, db, employee) {
   const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
   }).formatToParts(now).map(({ type, value }) => [type, value]));
-  const workDate = [dateParts.year, dateParts.month, dateParts.day].join('-');
+  const today = [dateParts.year, dateParts.month, dateParts.day].join('-');
+  const latest = await db.prepare(
+    'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
+  ).bind(employee.employee_code).first();
+  if (action === 'CHECK_IN' && latest?.action === 'CHECK_IN') {
+    return response({ error: 'attendance_conflict', event: latest }, 409);
+  }
+  const workDate = action === 'CHECK_OUT' && latest?.action === 'CHECK_IN' ? latest.work_date : today;
+  if (action === 'CHECK_OUT' && latest?.action === 'CHECK_IN') {
+    const elapsed = Math.floor((now.getTime() - Date.parse(latest.recorded_at)) / 60000);
+    if (elapsed < 540 && data.confirmedCheckIn !== latest.event_id) {
+      return response({ error: 'confirm_early_checkout', remaining_minutes: 540 - elapsed, check_in_id: latest.event_id }, 409);
+    }
+  }
 
   await db.prepare(
     "INSERT INTO attendance_events (event_id, employee_code, idempotency_key, action, work_date, recorded_at, branch_id, latitude, longitude, accuracy_m, selfie_jpeg_base64) " +
     "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT action FROM attendance_events WHERE employee_code = ? " +
     "AND work_date = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1), '') = ? " +
+    "AND (? = 'CHECK_IN' OR (SELECT event_id FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1) = ?) " +
     "ON CONFLICT (employee_code, idempotency_key) DO NOTHING"
   ).bind(crypto.randomUUID(), employee.employee_code, key, action, workDate, now.toISOString(),
-    employee.home_branch_id, latitude, longitude, accuracy, selfie, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN').run();
+    employee.home_branch_id, latitude, longitude, accuracy, selfie, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN',
+    action, employee.employee_code, latest?.event_id ?? '').run();
 
   const event = await db.prepare(
     'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
   ).bind(employee.employee_code, key).first();
-  if (!event || event.action !== action) return response({ error: 'attendance_conflict' }, 409);
+  if (!event || event.action !== action) {
+    const alreadyRecorded = await db.prepare(
+      'SELECT action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND work_date = ? AND action = ? ORDER BY recorded_at DESC LIMIT 1'
+    ).bind(employee.employee_code, workDate, action).first();
+    return response({ error: 'attendance_conflict', event: alreadyRecorded ?? null }, 409);
+  }
   return response({ event });
 }
 
@@ -360,37 +380,51 @@ attendance.addEventListener('click', async event => {
   if (!action) return;
   const buttons = attendance.querySelectorAll('button');
   buttons.forEach(item => { item.disabled = true; });
-  const key = pending.get(action) || crypto.randomUUID();
-  pending.set(action, key);
   try {
-    status.textContent = 'กำลังอ่านตำแหน่ง…';
-    const location = await readLocation();
-    const selfie = await takeFreshSelfie();
-    if (!selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
+    let payload = pending.get(action);
+    if (!payload) {
+      status.textContent = 'กำลังอ่านตำแหน่ง…';
+      const location = await readLocation();
+      const selfie = await takeFreshSelfie();
+      if (!selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
+      payload = { action, key: crypto.randomUUID(), ...location, selfie };
+      pending.set(action, payload);
+    }
     status.textContent = 'กำลังบันทึก…';
-    const result = await fetch('/api/staging/attendance', {
+    const send = () => fetch('/api/staging/attendance', {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, key, ...location, selfie }),
+      body: JSON.stringify(payload),
     });
-    if (result.ok) {
-      const { event: saved } = await result.json();
-      pending.delete(action);
-      const time = new Date(saved.recorded_at).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
-      status.textContent = (action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์') + 'จำลองสำเร็จ ' + time;
-    } else if (result.status === 409) {
-      pending.delete(action);
-      status.textContent = 'บันทึกไม่ได้ กรุณาเช็กอินก่อนเช็กเอาต์ หรือรายการนี้บันทึกไปแล้ว';
+    let result = await send();
+    let data = await result.json();
+    if (data.error === 'confirm_early_checkout') {
+      const hours = Math.floor(data.remaining_minutes / 60);
+      const minutes = data.remaining_minutes % 60;
+      if (!window.confirm('ยังไม่ครบ 9 ชั่วโมง เหลือ ' + hours + ' ชม. ' + minutes + ' นาที แน่ใจไหมว่าจะเช็กเอาต์?')) {
+        pending.delete(action);
+        status.textContent = 'ยังไม่ได้เช็กเอาต์';
+        return;
+      }
+      payload.confirmedCheckIn = data.check_in_id;
+      result = await send();
+      data = await result.json();
+    }
+    if (result.status < 500 && result.status !== 401) pending.delete(action);
+    if (data.event) {
+      const time = new Date(data.event.recorded_at).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
+      const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
+      status.textContent = result.ok ? label + 'จำลองสำเร็จ ' + time : label + 'ไว้แล้วเมื่อ ' + time;
     } else {
-      const { error } = await result.json();
       const messages = {
+        attendance_conflict: 'ยังเช็กเอาต์ไม่ได้ กรุณาเช็กอินก่อน',
         outside_branch: 'อยู่นอกรัศมีสาขา กรุณาเข้าใกล้จุดลงเวลาแล้วลองใหม่',
         gps_accuracy_required: 'ตำแหน่งยังคลาดเคลื่อน กรุณาไปจุดที่เปิดโล่งแล้วลองใหม่',
         branch_gps_unavailable: 'ยังไม่ได้ตั้งพิกัดสำหรับสาขานี้',
         selfie_required: 'ระบบยังรับรูปไม่สำเร็จ กรุณาถ่ายใหม่',
         line_login_required: 'กรุณาตรวจบัญชี LINE อีกครั้ง',
       };
-      status.textContent = messages[error] || 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
+      status.textContent = messages[data.error] || 'ยังยืนยันผลไม่ได้ กดปุ่มเดิมเพื่อตรวจรายการอีกครั้ง';
     }
   } catch (error) {
     status.textContent = error instanceof TypeError ? 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง' : error.message;

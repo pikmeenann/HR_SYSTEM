@@ -107,7 +107,14 @@ test('staging attendance persists exactly one event per action and recovers retr
   const retry = await write('CHECK_IN', checkIn);
   assert.deepEqual(await retry.json(), await first.json());
   assert.equal((await write('CHECK_IN', checkOut)).status, 409);
-  assert.equal((await write('CHECK_OUT', checkOut)).status, 200);
+  const early = await write('CHECK_OUT', checkOut);
+  assert.equal(early.status, 409);
+  const warning = await early.json();
+  assert.equal(warning.error, 'confirm_early_checkout');
+  assert.equal(warning.remaining_minutes, 540);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attendance_events').get().n, 1);
+  assert.equal((await write('CHECK_OUT', checkOut, {}, { confirmedCheckIn: 'other' })).status, 409);
+  assert.equal((await write('CHECK_OUT', checkOut, {}, { confirmedCheckIn: warning.check_in_id })).status, 200);
   assert.equal(db.prepare('SELECT count(*) AS n FROM attendance_events WHERE latitude IS NOT NULL AND selfie_jpeg_base64 IS NOT NULL').get().n, 2);
   assert.equal((await write('CHECK_IN', checkIn, { HR_ENVIRONMENT: 'production' })).status, 404);
 });
