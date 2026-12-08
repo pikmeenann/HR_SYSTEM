@@ -66,6 +66,13 @@ async function readMyEmployee(request, env, operation) {
   ).bind(identity.sub).first();
   if (!employee) return response({ error: 'employee_access_required' }, 403);
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
+  if (env.HR_ENVIRONMENT === 'staging' && employee.employee_code.startsWith('TEST-')) {
+    const latest = await env.HR_DB.prepare(
+      'SELECT action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
+    ).bind(employee.employee_code).first();
+    const openCheckIn = latest?.action === 'CHECK_IN' ? latest.recorded_at : null;
+    return response({ employee, openCheckIn });
+  }
   return response({ employee });
 }
 
@@ -222,6 +229,11 @@ function liffPage(env) {
   <section class="card" id="test-attendance" hidden>
     <h2>ลงเวลาจำลอง</h2>
     <p class="hint">รายการจะบันทึกในฐานทดสอบ</p>
+    <div id="checkout-reminder" hidden>
+      <p>เช็กอินมาอย่างน้อย 11 ชั่วโมงแล้ว ยังทำงานอยู่หรือลืมเช็กเอาต์?</p>
+      <button class="checkout" id="still-working" type="button">ยังทำงานอยู่</button>
+      <p class="hint">ถ้าออกจากสาขาแล้ว ให้แจ้งหัวหน้าพร้อมเวลาออกจริง</p>
+    </div>
     <div class="actions">
       <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
@@ -259,6 +271,27 @@ renew.addEventListener('click', () => {
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
+const reminder = document.getElementById('checkout-reminder');
+let reminderTimer;
+let dismissedCheckIn;
+let openCheckIn;
+
+function setOpenCheckIn(value) {
+  clearTimeout(reminderTimer);
+  openCheckIn = value;
+  reminder.hidden = true;
+  if (!openCheckIn || dismissedCheckIn === openCheckIn) return;
+  const elapsed = Date.now() - Date.parse(openCheckIn);
+  if (!Number.isFinite(elapsed)) return;
+  const remaining = 11 * 3600000 - elapsed;
+  if (remaining <= 0) reminder.hidden = false;
+  else reminderTimer = setTimeout(() => setOpenCheckIn(openCheckIn), remaining);
+}
+
+document.getElementById('still-working').onclick = () => {
+  dismissedCheckIn = openCheckIn;
+  setOpenCheckIn(openCheckIn);
+};
 const capture = document.getElementById('capture');
 const preview = document.getElementById('selfie-preview');
 const take = document.getElementById('take-selfie');
@@ -413,6 +446,7 @@ attendance.addEventListener('click', async event => {
     if (result.status < 500 && result.status !== 401) pending.delete(action);
     if (data.event) {
       const time = new Date(data.event.recorded_at).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
+      if (result.ok) setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'จำลองสำเร็จ ' + time : label + 'ไว้แล้วเมื่อ ' + time;
     } else {
@@ -472,8 +506,9 @@ button.addEventListener('click', async () => {
     if (!token) throw new Error('LINE ID token missing');
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) {
-      const { employee } = await result.json();
+      const { employee, openCheckIn } = await result.json();
       greetEmployee(employee);
+      setOpenCheckIn(openCheckIn);
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
