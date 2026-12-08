@@ -1,3 +1,6 @@
+import { bangkokWorkDate } from '../payroll-window.mjs';
+import { defaultOfficeShift } from '../office-schedule.mjs';
+
 function response(body, status = 200) {
   return Response.json(body, {
     status,
@@ -75,7 +78,18 @@ async function readMyEmployee(request, env, operation) {
       'SELECT action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
     ).bind(employee.employee_code).first();
     const openCheckIn = latest?.action === 'CHECK_IN' ? latest.recorded_at : null;
-    return response({ employee, openCheckIn });
+    const workDate = bangkokWorkDate(new Date());
+    let officeSchedule = null;
+    if (employee.payroll_group === 'office') {
+      try {
+        const shift = defaultOfficeShift(workDate);
+        officeSchedule = shift ? { kind: 'standard', ...shift } : { kind: 'no_default_shift' };
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        officeSchedule = { kind: 'calendar_unavailable' };
+      }
+    }
+    return response({ employee, openCheckIn, latestAttendance: latest ?? null, officeSchedule });
   }
   return response({ employee });
 }
@@ -200,10 +214,7 @@ async function recordTestAttendance(request, db, employee) {
     return response({ error: 'outside_branch' }, 422);
   }
   const now = new Date();
-  const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(now).map(({ type, value }) => [type, value]));
-  const today = [dateParts.year, dateParts.month, dateParts.day].join('-');
+  const today = bangkokWorkDate(now);
   const latest = await db.prepare(
     'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
   ).bind(employee.employee_code).first();
@@ -294,6 +305,8 @@ function liffPage(env) {
   <section class="card" id="test-attendance" hidden>
     <h2>ลงเวลาจำลอง</h2>
     <p class="hint">รายการจะบันทึกในฐานทดสอบ</p>
+    <div class="hint" id="office-workday" hidden></div>
+    <p class="hint" id="latest-attendance" hidden></p>
     <div id="checkout-reminder" hidden>
       <p>เช็กอินมาอย่างน้อย 11 ชั่วโมงแล้ว ยังทำงานอยู่หรือลืมเช็กเอาต์?</p>
       <button class="checkout" id="still-working" type="button">ยังทำงานอยู่</button>
@@ -346,6 +359,23 @@ renew.addEventListener('click', () => {
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
+const officeWorkday = document.getElementById('office-workday');
+const latestAttendance = document.getElementById('latest-attendance');
+
+function renderWorkday(schedule, latest) {
+  officeWorkday.hidden = !schedule;
+  if (schedule?.kind === 'standard') {
+    officeWorkday.textContent = 'กะมาตรฐานวันนี้ ' + schedule.startTime + '–' + schedule.endTime +
+      ' น. พัก ' + schedule.breakMinutes + ' นาที';
+  } else if (schedule) {
+    officeWorkday.textContent = schedule.kind === 'no_default_shift' ? 'วันนี้ไม่มีกะมาตรฐานออฟฟิศ' : 'ยังไม่มีข้อมูลปฏิทินออฟฟิศสำหรับวันนี้';
+  }
+  latestAttendance.hidden = !latest;
+  if (latest) {
+    latestAttendance.textContent = 'ล่าสุด ' + (latest.action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์') +
+      ' ' + formatThaiTime(latest.recorded_at);
+  }
+}
 const manual = document.getElementById('manual-checkout');
 const review = document.getElementById('checkout-review');
 const reviewList = document.getElementById('review-list');
@@ -590,7 +620,11 @@ attendance.addEventListener('click', async event => {
     }
     if (result.status < 500 && result.status !== 401) pending.delete(action);
     if (data.event) {
-      const time = new Date(data.event.recorded_at).toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
+      if (result.ok) {
+        latestAttendance.hidden = false;
+        latestAttendance.textContent = 'ล่าสุด ' + (action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์') + ' ' + formatThaiTime(data.event.recorded_at);
+      }
+      const time = formatThaiTime(data.event.recorded_at);
       if (result.ok) setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'จำลองสำเร็จ ' + time : label + 'ไว้แล้วเมื่อ ' + time;
@@ -651,9 +685,10 @@ button.addEventListener('click', async () => {
     if (!token) throw new Error('LINE ID token missing');
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) {
-      const { employee, openCheckIn } = await result.json();
+      const { employee, openCheckIn, latestAttendance, officeSchedule } = await result.json();
       greetEmployee(employee);
       setOpenCheckIn(openCheckIn);
+      renderWorkday(officeSchedule, latestAttendance);
       if (['OWNER', 'MANAGER'].includes(employee.role)) await loadCheckoutReview();
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';

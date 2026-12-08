@@ -137,6 +137,13 @@ test('staging attendance persists exactly one event per action and recovers retr
   const forgotten = await write('CHECK_IN', '00000000-0000-0000-0000-000000000005');
   const event = (await forgotten.json()).event;
   t.mock.timers.setTime(Date.parse('2026-12-10T14:00:00Z'));
+  const statusResult = await worker.fetch(new Request('https://hr.example/api/me', { headers: { Authorization: 'Bearer test-token' } }),env);
+  const status = await statusResult.json();
+  assert.equal(status.officeSchedule.kind, 'standard');
+  assert.equal(status.officeSchedule.startTime, '07:30');
+  assert.equal(status.officeSchedule.endTime, '16:30');
+  assert.equal(status.officeSchedule.breakMinutes, 60);
+  assert.equal(status.latestAttendance.action, 'CHECK_IN');
   const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
   assert.deepEqual(await submitted.json(), {decision:'PENDING'});
   assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().n, 0);
