@@ -30,3 +30,17 @@ test('accepts a leap day and rejects invalid dates and unassigned groups', () =>
   assert.throws(() => payrollWindow('office', '2026-02-29'), RangeError);
   assert.throws(() => payrollWindow('other', '2026-02-25'), RangeError);
 });
+
+test('the two payroll workbooks use distinct windows for each shared closing month', () => {
+  const referenceWindows = [
+    ['office', '2026-09-26', '2026-10-25'],
+    ['office', '2026-10-26', '2026-11-25'],
+    ['retail', '2026-09-21', '2026-10-20'],
+    ['retail', '2026-10-21', '2026-11-20'],
+  ];
+  for (const [group, startDate, endDate] of referenceWindows) {
+    const expected = { group, startDate, endDate };
+    assert.deepEqual(payrollWindow(group, startDate), expected);
+    assert.deepEqual(payrollWindow(group, endDate), expected);
+  }
+});
