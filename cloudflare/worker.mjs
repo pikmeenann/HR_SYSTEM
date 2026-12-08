@@ -72,6 +72,9 @@ async function readMyEmployee(request, env, operation) {
     return applicationRequest(request, env.HR_DB, identity.sub, operation);
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
+  if (operation === 'application-list' || operation === 'application-decision') {
+    return reviewApplications(request, env, employee, operation);
+  }
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
   if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee);
   if (operation === 'review-list' || operation === 'review-checkout') {
@@ -163,6 +166,36 @@ async function applicationRequest(request, db, subject, operation) {
   const saved = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
     .bind(subject).first();
   return saved ? response({ application: saved }) : response({ error: 'invalid_branch_option' }, 409);
+}
+
+async function reviewApplications(request, env, reviewer, operation) {
+  const owner = reviewer.role === 'OWNER';
+  const manager = reviewer.role === 'MANAGER' &&
+    String(env.HR_RETAIL_MANAGER_CODES ?? '').split(',').map(code => code.trim()).includes(reviewer.employee_code);
+  if (!reviewer.employee_code.startsWith('TEST-') || (!owner && !manager)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const db = env.HR_DB;
+  const scope = "o.branch_id GLOB 'TEST-*' AND (? = 1 OR o.branch_id <> 'TEST-OFFICE')";
+  if (operation === 'application-list') {
+    const { results } = await db.prepare(
+      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, a.document_type " +
+      "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
+      "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
+    ).bind(owner ? 1 : 0).all();
+    return response({ applications: results });
+  }
+  const data = await request.json().catch(() => null);
+  if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
+    return response({ error: 'invalid_review' }, 400);
+  }
+  const result = await db.prepare(
+    "UPDATE employee_applications SET status = ?, reviewed_by = ?, reviewed_at = ? " +
+    "WHERE application_id = ? AND status = 'PENDING' " +
+    "AND NOT EXISTS (SELECT 1 FROM employees e WHERE e.line_user_id = employee_applications.line_user_id) " +
+    "AND EXISTS (SELECT 1 FROM registration_options o WHERE o.option_id = employee_applications.option_id AND o.active = 1 AND " + scope + ")"
+  ).bind(data.decision, reviewer.employee_code, new Date().toISOString(), data.id, owner ? 1 : 0).run();
+  return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
 async function requestCheckout(request, db, employee) {
@@ -427,6 +460,10 @@ function liffPage(env) {
     <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
   </form>
+  <section class="card" id="application-review" hidden>
+    <h2>ใบสมัครพนักงานจำลอง</h2>
+    <div id="application-list"></div>
+  </section>
   <section class="card" id="checkout-review" hidden>
     <h2>คำขอแก้เวลาออกงาน</h2>
     <div id="review-list"></div>
@@ -517,6 +554,43 @@ renew.addEventListener('click', () => {
 });
 const pair = document.getElementById('pair');
 const registration = document.getElementById('registration');
+const applicationReview = document.getElementById('application-review');
+const applicationList = document.getElementById('application-list');
+
+async function loadApplicationReview() {
+  const result = await fetch('/api/staging/application-review', { headers: requestHeaders() });
+  if (!result.ok) return;
+  const { applications } = await result.json();
+  applicationReview.hidden = false;
+  applicationList.replaceChildren();
+  if (!applications.length) applicationList.textContent = 'ยังไม่มีใบสมัครรอตรวจ';
+  for (const application of applications) {
+    const item = document.createElement('article');
+    item.className = 'card';
+    const name = document.createElement('p');
+    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label;
+    item.append(name);
+    for (const [decision, label] of [['APPROVED', 'อนุมัติ'], ['REJECTED', 'ปฏิเสธ']]) {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.textContent = label;
+      control.onclick = async () => {
+        if (!window.confirm(label + 'ใบสมัครนี้?')) return;
+        try {
+          const result = await fetch('/api/staging/application-review', {
+            method: 'POST', headers: requestHeaders(), body: JSON.stringify({id: application.application_id, decision}),
+          });
+          status.textContent = result.ok ? 'บันทึกผลตรวจใบสมัครแล้ว' : 'บันทึกผลไม่ได้ กรุณาโหลดรายการใหม่';
+          await loadApplicationReview();
+        } catch {
+          status.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
+        }
+      };
+      item.append(control);
+    }
+    applicationList.append(item);
+  }
+}
 const applicationStatus = { PENDING: 'ส่งใบสมัครแล้ว รอตรวจ', APPROVED: 'ใบสมัครได้รับอนุมัติแล้ว', REJECTED: 'ใบสมัครไม่ผ่านการอนุมัติ' };
 
 async function showRegistration() {
@@ -905,13 +979,14 @@ button.addEventListener('click', async () => {
       greetEmployee(employee);
       setOpenCheckIn(openCheckIn);
       renderWorkday(officeSchedule, latestAttendance);
-      if (['OWNER', 'MANAGER'].includes(employee.role)) await loadCheckoutReview();
+      if (['OWNER', 'MANAGER'].includes(employee.role)) {
+        await Promise.all([loadCheckoutReview(), loadApplicationReview()]);
+      }
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
     }
     else if (result.status === 403) {
-      pair.hidden = false;
       await showRegistration();
     }
     else if (result.status === 401) {
@@ -940,6 +1015,8 @@ export default {
       ['POST /api/staging/pair', 'pair'],
       ['GET /api/staging/registration', 'registration-options'],
       ['POST /api/staging/registration', 'registration'],
+      ['GET /api/staging/application-review', 'application-list'],
+      ['POST /api/staging/application-review', 'application-decision'],
       ['POST /api/staging/attendance', 'attendance'],
       ['POST /api/staging/checkout-request', 'checkout-request'],
       ['GET /api/staging/checkout-review', 'review-list'],

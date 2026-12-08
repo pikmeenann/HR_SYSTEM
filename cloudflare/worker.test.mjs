@@ -82,6 +82,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0003_staging_attendance_evidence.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0004_checkout_requests.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0005_employee_applications.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0006_application_approval.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
@@ -160,6 +161,20 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.deepEqual(await (await api('registration', 'applicant-token', application)).json(), applied);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM employee_applications').get().count, 1);
   assert.deepEqual(Object.keys(applied.application).sort(), ['application_id', 'status']);
+  const applicantCheckIn = () => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
+    method: 'POST', headers: { Authorization: 'Bearer applicant-token' },
+    body: JSON.stringify({ action: 'CHECK_IN', key: '00000000-0000-0000-0000-000000000099', latitude:14.084009, longitude:100.6294454, accuracy:10, selfie:'/9j/2Q==' }),
+  }), env);
+  assert.equal((await applicantCheckIn()).status, 403);
+  const managerQueue = await (await api('application-review', 'manager-token')).json();
+  assert.deepEqual(managerQueue.applications, []);
+  const decisionInput = {id:applied.application.application_id,decision:'APPROVED'};
+  assert.equal((await api('application-review', 'manager-token', decisionInput)).status, 409);
+  const ownerQueue = await (await api('application-review', 'owner-token')).json();
+  assert.equal(ownerQueue.applications[0].label, 'ออฟฟิศ');
+  assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 200);
+  assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 409);
+  assert.equal((await applicantCheckIn()).status, 200);
   const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
   assert.deepEqual(await submitted.json(), {decision:'PENDING'});
   assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().n, 0);
