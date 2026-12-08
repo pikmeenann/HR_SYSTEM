@@ -156,3 +156,33 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('checkout-review', 'owner-token', decision)).status, 409);
   assert.equal(db.prepare("SELECT recorded_at FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().recorded_at, '2026-12-10T12:00:00.000Z');
 });
+
+test('the welcome follows device and saved language while keeping the employee team', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const page = await worker.fetch(new Request('https://hr.example/liff/'), {
+    HR_ENVIRONMENT: 'staging', HR_LIFF_ID: '1234-test',
+  });
+  const script = (await page.text()).match(/<script>([\s\S]+)<\/script>/)[1];
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      addEventListener(name, handler) { this[name] = handler; },
+    });
+    return elements.get(id);
+  };
+  const saved = [];
+  runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' });", {
+    document: { getElementById: get, querySelector: get },
+    navigator: { languages: ['lo-LA', 'en'] },
+    Math: { floor: Math.floor, random: () => 0.5 },
+    localStorage: { getItem: () => null, setItem: (...pair) => saved.push(pair) },
+  });
+  assert.match(get('greeting').textContent, /ທີມຫ້ອງການ/);
+  assert.match(get('welcome-note').textContent, /ຮອຍຍິ້ມ/);
+  const selector = get('welcome-language');
+  selector.value = 'my';
+  selector.change();
+  assert.match(get('greeting').textContent, /ရုံးအဖွဲ့/);
+  assert.match(get('welcome-note').textContent, /အပြုံး/);
+  assert.deepEqual(saved, [['hr-welcome-language', 'my']]);
+});

@@ -268,6 +268,7 @@ function liffPage(env) {
   main { max-width: 520px; margin: auto; padding: 24px 16px 40px; }
   .brand { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
   .brand strong { font-size: 1.125rem; }
+  .brand select { font: inherit; font-size: .875rem; background: #fff; border: 1px solid #9caf99; border-radius: 10px; padding: 7px; }
   .brand span { color: #516450; font-size: .875rem; }
   .hero { padding: 22px; border-radius: 24px; background: #dfedc8; border: 1px solid #cddeb6; }
   h1, h2, p { margin: 0; }
@@ -292,10 +293,18 @@ function liffPage(env) {
 </head>
 <body>
 <main>
-  <div class="brand"><strong>HR for All</strong><span>ระบบทดสอบ</span></div>
+  <div class="brand">
+    <strong>HR for All</strong>
+    <span>ระบบทดสอบ</span>
+    <select id="welcome-language" aria-label="Language / ภาษา">
+      <option value="th" lang="th">ไทย</option>
+      <option value="lo" lang="lo">ລາວ</option>
+      <option value="my" lang="my">မြန်မာ</option>
+    </select>
+  </div>
   <header class="hero">
     <h1 id="greeting">สวัสดีทีมของเรา ☀️</h1>
-    <p>ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
+    <p id="welcome-note">ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
   </header>
   <section class="card" aria-label="บัญชีและสถานะ">
     <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
@@ -347,6 +356,65 @@ function liffPage(env) {
 const button = document.getElementById('sign-in');
 const status = document.getElementById('status');
 const greeting = document.getElementById('greeting');
+const welcomeNote = document.getElementById('welcome-note');
+const languageSelect = document.getElementById('welcome-language');
+const welcome = {
+  th: {
+    team: { general: 'สวัสดีทีมของเรา', office: 'สวัสดีทีมออฟฟิศ', retail: 'สวัสดีทีมหน้าร้าน' },
+    messages: [
+      'ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿',
+      'เริ่มวันใหม่ด้วยรอยยิ้ม ขอให้วันนี้งานราบรื่นนะ 🌼',
+      'ขอบคุณที่มาช่วยกันวันนี้ ขอให้มีเรื่องดี ๆ ระหว่างวันนะ 💚',
+    ],
+    checkAccount: 'ตรวจบัญชี LINE', in: 'เช็กอินจำลอง', out: 'เช็กเอาต์จำลอง',
+  },
+  lo: {
+    team: { general: 'ສະບາຍດີທີມຂອງເຮົາ', office: 'ສະບາຍດີທີມຫ້ອງການ', retail: 'ສະບາຍດີທີມໜ້າຮ້ານ' },
+    messages: [
+      'ຂໍໃຫ້ມື້ນີ້ເປັນມື້ທີ່ດີ ຄ່ອຍໆເຮັດເທື່ອລະຢ່າງ ເຮົາເປັນກຳລັງໃຈໃຫ້ 🌿',
+      'ເລີ່ມມື້ໃໝ່ດ້ວຍຮອຍຍິ້ມ ຂໍໃຫ້ວຽກມື້ນີ້ລາບລື່ນ 🌼',
+      'ຂອບໃຈທີ່ມາຊ່ວຍກັນມື້ນີ້ ຂໍໃຫ້ພົບເລື່ອງດີໆ ຕະຫຼອດມື້ 💚',
+    ],
+    checkAccount: 'ກວດບັນຊີ LINE', in: 'ລົງເວລາເຂົ້າ (ທົດລອງ)', out: 'ລົງເວລາອອກ (ທົດລອງ)',
+  },
+  my: {
+    team: { general: 'အသင်းသားအားလုံး မင်္ဂလာပါ', office: 'ရုံးအဖွဲ့ မင်္ဂလာပါ', retail: 'ဆိုင်အဖွဲ့ မင်္ဂလာပါ' },
+    messages: [
+      'ဒီနေ့ ကောင်းမွန်တဲ့နေ့လေး ဖြစ်ပါစေ။ တစ်ခုပြီးတစ်ခု လုပ်သွားပါ။ အားပေးနေပါတယ် 🌿',
+      'နေ့သစ်ကို အပြုံးနဲ့ စတင်လိုက်ပါ။ ဒီနေ့ အလုပ်အဆင်ပြေပါစေ 🌼',
+      'ဒီနေ့ အတူတူ ကူညီလုပ်ကိုင်ပေးလို့ ကျေးဇူးတင်ပါတယ်။ ကောင်းတဲ့အရာလေးတွေ ကြုံတွေ့ပါစေ 💚',
+    ],
+    checkAccount: 'LINE အကောင့် စစ်ဆေးရန်', in: 'အလုပ်ဝင်ချိန် (စမ်းသပ်)', out: 'အလုပ်ဆင်းချိန် (စမ်းသပ်)',
+  },
+};
+let selectedLanguage;
+try { selectedLanguage = localStorage.getItem('hr-welcome-language'); } catch {}
+const deviceLanguages = (navigator.languages || [navigator.language]).map(value => value?.split('-')[0].toLowerCase());
+let language = Object.hasOwn(welcome, selectedLanguage) ? selectedLanguage :
+  deviceLanguages.find(value => Object.hasOwn(welcome, value)) || 'th';
+const messageIndex = Math.floor(Math.random() * welcome.th.messages.length);
+let welcomeTeam = 'general';
+
+function renderWelcome() {
+  const copy = welcome[language];
+  languageSelect.value = language;
+  greeting.lang = welcomeNote.lang = button.lang = language;
+  greeting.textContent = copy.team[welcomeTeam] + ' ☀️';
+  welcomeNote.textContent = copy.messages[messageIndex];
+  button.textContent = copy.checkAccount;
+  const checkIn = document.querySelector('[data-test-action="CHECK_IN"]');
+  const checkOut = document.querySelector('[data-test-action="CHECK_OUT"]');
+  checkIn.lang = checkOut.lang = language;
+  checkIn.textContent = copy.in;
+  checkOut.textContent = copy.out;
+}
+
+languageSelect.addEventListener('change', () => {
+  language = languageSelect.value;
+  try { localStorage.setItem('hr-welcome-language', language); } catch {}
+  renderWelcome();
+});
+renderWelcome();
 const renew = document.getElementById('renew-session');
 renew.addEventListener('click', () => {
   try {
@@ -581,7 +649,8 @@ function readLocation() {
   });
 }
 function greetEmployee(employee) {
-  greeting.textContent = employee.payroll_group === 'office' ? 'สวัสดีทีมออฟฟิศ ☀️' : 'สวัสดีทีมหน้าร้าน ☀️';
+  welcomeTeam = employee.payroll_group === 'office' ? 'office' : 'retail';
+  renderWelcome();
 }
 attendance.addEventListener('click', async event => {
   const action = event.target.dataset.testAction;
