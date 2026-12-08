@@ -147,9 +147,11 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(status.latestAttendance.action, 'CHECK_IN');
   const registration = await (await api('registration', 'applicant-token')).json();
   assert.deepEqual(registration.options.slice(0, 4).map(option => option.option_id),
-    ['test-office-sf', 'test-office-pikmee', 'TEST-P CL', 'TEST-P LP']);
+    ['test-office', 'TEST-P CL', 'TEST-P LP', 'TEST-P PK']);
+  assert.equal(registration.options[0].label, 'ออฟฟิศ');
+  assert.equal(db.prepare('SELECT employer_code FROM registration_options WHERE option_id = ?').get('test-office').employer_code, null);
   const application = {
-    firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office-sf',
+    firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
     documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
   };
   assert.equal((await api('registration', 'applicant-token', { ...application, birthDate: '2026-02-30' })).status, 400);

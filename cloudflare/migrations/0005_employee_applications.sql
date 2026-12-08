@@ -1,7 +1,7 @@
 CREATE TABLE registration_options (
   option_id TEXT PRIMARY KEY NOT NULL,
   branch_id TEXT NOT NULL REFERENCES branches(branch_id),
-  employer_code TEXT NOT NULL,
+  employer_code TEXT,
   label TEXT NOT NULL,
   display_order INTEGER NOT NULL,
   active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0,1))
@@ -25,9 +25,7 @@ CREATE TABLE employee_applications (
 );
 
 INSERT INTO registration_options (option_id, branch_id, employer_code, label, display_order)
-SELECT 'test-office-sf', branch_id, 'SF', 'ออฟฟิศ SF (ทดสอบ)', 10 FROM branches WHERE branch_id = 'TEST-OFFICE'
-UNION ALL
-SELECT 'test-office-pikmee', branch_id, 'PIKMEE', 'สำนักงาน PikMee (ทดสอบ)', 20 FROM branches WHERE branch_id = 'TEST-OFFICE';
+SELECT 'test-office', branch_id, NULL, 'ออฟฟิศ', 10 FROM branches WHERE branch_id = 'TEST-OFFICE';
 
 WITH legacy(branch_id, label, employer, position) AS (VALUES
   ('TEST-P CL', 'พิคมี ชิดลม', 'PIKMEE', 30),
