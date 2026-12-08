@@ -79,6 +79,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.after(() => db.close());
   db.exec(readFileSync(new URL('./migrations/0001_attendance_foundation.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO database_environment VALUES(1,'staging'); INSERT INTO branches (branch_id,name) VALUES('TEST-OFFICE','Test'); INSERT INTO employees VALUES('TEST-001','mock-line','office','STAFF','TEST-OFFICE',1)");
+  db.exec(readFileSync(new URL('./migrations/0003_staging_attendance_evidence.sql', import.meta.url), 'utf8'));
   const env = {
     HR_ENVIRONMENT: 'staging',
     LINE_LOGIN_CHANNEL_ID: '1234',
@@ -91,18 +92,22 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.mock.method(globalThis, 'fetch', async () => Response.json({
     sub: 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
   }));
-  const write = (action, key, overrides = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
-    method: 'POST', headers: { Authorization: 'Bearer test-token' }, body: action + ' ' + key,
+  const write = (action, key, overrides = {}, evidence = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
+    method: 'POST', headers: { Authorization: 'Bearer test-token' },
+    body: JSON.stringify({ action, key, latitude: 14.084009, longitude: 100.6294454, accuracy: 10, selfie: '/9j/2Q==', ...evidence }),
   }), { ...env, ...overrides });
   const checkIn = '00000000-0000-0000-0000-000000000001';
   const checkOut = '00000000-0000-0000-0000-000000000002';
   assert.equal((await write('CHECK_OUT', checkOut)).status, 409);
+  assert.equal((await write('CHECK_IN', checkIn, {}, { latitude: 14.1 })).status, 422);
+  assert.equal((await write('CHECK_IN', checkIn, {}, { selfie: '' })).status, 422);
+  assert.equal((await write('CHECK_IN', checkIn, {}, { accuracy: 110 })).status, 422);
   const first = await write('CHECK_IN', checkIn);
   assert.equal(first.status, 200);
   const retry = await write('CHECK_IN', checkIn);
   assert.deepEqual(await retry.json(), await first.json());
   assert.equal((await write('CHECK_IN', checkOut)).status, 409);
   assert.equal((await write('CHECK_OUT', checkOut)).status, 200);
-  assert.equal(db.prepare('SELECT count(*) AS n FROM attendance_events').get().n, 2);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM attendance_events WHERE latitude IS NOT NULL AND selfie_jpeg_base64 IS NOT NULL').get().n, 2);
   assert.equal((await write('CHECK_IN', checkIn, { HR_ENVIRONMENT: 'production' })).status, 404);
 });

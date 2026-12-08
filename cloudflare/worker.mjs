@@ -75,9 +75,58 @@ async function recordTestAttendance(request, db, employee) {
     return response({ error: 'test_employee_required' }, 403);
   }
 
-  const match = /^(CHECK_IN|CHECK_OUT) ([a-f0-9-]{36})$/.exec(await request.text());
-  if (!match) return response({ error: 'invalid_attendance_request' }, 400);
-  const [, action, key] = match;
+  const reader = request.body?.getReader();
+  let body = '';
+  if (!reader) return response({ error: 'invalid_attendance_request' }, 400);
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    bytes += value.length;
+    if (bytes > 205000) {
+      await reader.cancel();
+      return response({ error: 'selfie_too_large' }, 413);
+    }
+    body += decoder.decode(value, { stream: true });
+  }
+  let data;
+  try { data = JSON.parse(body + decoder.decode()); }
+  catch { return response({ error: 'invalid_attendance_request' }, 400); }
+  const { action, key, latitude, longitude, accuracy, selfie } = data ?? {};
+  if (!['CHECK_IN', 'CHECK_OUT'].includes(action) || typeof key !== 'string' ||
+      !/^[a-f0-9-]{36}$/.test(key)) {
+    return response({ error: 'invalid_attendance_request' }, 400);
+  }
+
+  const previous = await db.prepare(
+    'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
+  ).bind(employee.employee_code, key).first();
+  if (previous) return previous.action === action
+    ? response({ event: previous }) : response({ error: 'attendance_conflict' }, 409);
+
+  if (![latitude, longitude, accuracy].every(Number.isFinite) ||
+      Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || accuracy < 0 || accuracy > 100) {
+    return response({ error: 'gps_accuracy_required' }, 422);
+  }
+  if (typeof selfie !== 'string' || selfie.length > 200000 || selfie.length % 4 !== 0 ||
+      !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(selfie)) {
+    return response({ error: 'selfie_required' }, 422);
+  }
+  const jpeg = atob(selfie);
+  if (!jpeg.endsWith(String.fromCharCode(255, 217))) return response({ error: 'selfie_required' }, 422);
+  const branch = await db.prepare('SELECT latitude, longitude, radius_m FROM branches WHERE branch_id = ?')
+    .bind(employee.home_branch_id).first();
+  if (!branch || ![branch.latitude, branch.longitude, branch.radius_m].every(Number.isFinite) || branch.radius_m <= 0) {
+    return response({ error: 'branch_gps_unavailable' }, 503);
+  }
+  const radians = Math.PI / 180;
+  const a = Math.sin((latitude - branch.latitude) * radians / 2) ** 2 +
+    Math.cos(latitude * radians) * Math.cos(branch.latitude * radians) *
+    Math.sin((longitude - branch.longitude) * radians / 2) ** 2;
+  if (12742000 * Math.asin(Math.sqrt(Math.min(1, a))) > branch.radius_m) {
+    return response({ error: 'outside_branch' }, 422);
+  }
   const now = new Date();
   const dateParts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
     timeZone: 'Asia/Bangkok', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -85,12 +134,12 @@ async function recordTestAttendance(request, db, employee) {
   const workDate = [dateParts.year, dateParts.month, dateParts.day].join('-');
 
   await db.prepare(
-    "INSERT INTO attendance_events (event_id, employee_code, idempotency_key, action, work_date, recorded_at, branch_id) " +
-    "SELECT ?, ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT action FROM attendance_events WHERE employee_code = ? " +
+    "INSERT INTO attendance_events (event_id, employee_code, idempotency_key, action, work_date, recorded_at, branch_id, latitude, longitude, accuracy_m, selfie_jpeg_base64) " +
+    "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT action FROM attendance_events WHERE employee_code = ? " +
     "AND work_date = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1), '') = ? " +
     "ON CONFLICT (employee_code, idempotency_key) DO NOTHING"
   ).bind(crypto.randomUUID(), employee.employee_code, key, action, workDate, now.toISOString(),
-    employee.home_branch_id, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN').run();
+    employee.home_branch_id, latitude, longitude, accuracy, selfie, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN').run();
 
   const event = await db.prepare(
     'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
@@ -130,6 +179,9 @@ function liffPage(env) {
   :focus-visible { outline: 3px solid #235d4b; outline-offset: 3px; }
   .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr)); gap: 10px; }
   .checkout { background: #ffe0a7; color: #55351d; border-color: #f3ce90; }
+  #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
+  #capture::backdrop { background: #15281bc0; }
+  #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
   #renew-session { margin-top: 10px; }
   #status:not(:empty) { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: #eef6e8; overflow-wrap: anywhere; }
   #pair input { display: block; width: 100%; margin: 6px 0 10px; border: 1px solid #9caf99; padding: 8px 10px; }
@@ -159,6 +211,16 @@ function liffPage(env) {
     <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
   </form>
+  <dialog id="capture">
+    <h2>ถ่ายเซลฟี่ด้วยกล้องหน้า</h2>
+    <p>มองตรง เห็นตาทั้งสองข้าง และให้ใบหน้าอยู่ครบในภาพ</p>
+    <video id="selfie-preview" autoplay playsinline muted></video>
+    <p id="photo-status" role="status"></p>
+    <div class="actions">
+      <button id="take-selfie" type="button" disabled>ถ่ายรูป</button>
+      <button id="cancel-selfie" class="checkout" type="button">ยกเลิก</button>
+    </div>
+  </dialog>
 </main>
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <script>
@@ -177,6 +239,119 @@ renew.addEventListener('click', () => {
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
+const capture = document.getElementById('capture');
+const preview = document.getElementById('selfie-preview');
+const take = document.getElementById('take-selfie');
+const photoStatus = document.getElementById('photo-status');
+document.getElementById('cancel-selfie').onclick = () => capture.close();
+let detectorPromise;
+
+function getFaceDetector() {
+  detectorPromise ||= import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/+esm')
+    .then(async ({ FilesetResolver, FaceDetector }) => {
+      const vision = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm');
+      return FaceDetector.createFromOptions(vision, {
+        baseOptions: {modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite'},
+        runningMode: 'IMAGE', minDetectionConfidence: 0.65,
+      });
+    }).catch(error => { detectorPromise = undefined; throw error; });
+  return detectorPromise;
+}
+
+function inspectSelfie(canvas, context, detector) {
+  const { width, height } = canvas;
+  const faces = detector.detect(canvas).detections;
+  if (faces.length !== 1) return 'ให้มีใบหน้าคนเดียวอยู่กลางภาพ';
+  const { boundingBox: face, keypoints } = faces[0];
+  const eyes = keypoints.slice(0, 2);
+  const centered = face.originX >= width * .045 && face.originY >= height * .045 &&
+    face.originX + face.width <= width * .955 && face.originY + face.height <= height * .955;
+  if (!centered || face.width < width * .24 || eyes.length !== 2 ||
+      eyes.some(eye => eye.x < .08 || eye.x > .92 || eye.y < .08 || eye.y > .85) ||
+      Math.abs(eyes[0].x - eyes[1].x) < .08 || Math.abs(eyes[0].y - eyes[1].y) > .10) {
+    return 'ขยับหน้าให้อยู่กลางภาพและมองตรง ให้เห็นตาทั้งสองข้าง';
+  }
+  const pixels = context.getImageData(face.originX, face.originY, face.width, face.height);
+  const gray = Array.from({ length: pixels.width * pixels.height }, (_, i) =>
+    .299 * pixels.data[i * 4] + .587 * pixels.data[i * 4 + 1] + .114 * pixels.data[i * 4 + 2]);
+  const average = gray.reduce((sum, value) => sum + value, 0) / gray.length;
+  if (average < 45 || average > 225) return 'ปรับแสงให้เห็นใบหน้าชัดขึ้น';
+  let sum = 0, squares = 0, count = 0;
+  for (let y = 1; y < pixels.height - 1; y++) {
+    for (let x = 1; x < pixels.width - 1; x++) {
+      const i = y * pixels.width + x;
+      const edge = gray[i - 1] + gray[i + 1] + gray[i - pixels.width] + gray[i + pixels.width] - 4 * gray[i];
+      sum += edge;
+      squares += edge * edge;
+      count++;
+    }
+  }
+  if (squares / count - (sum / count) ** 2 < 24) return 'ภาพเบลอ ถือกล้องให้นิ่งแล้วถ่ายใหม่';
+  return '';
+}
+
+function takeFreshSelfie() {
+  return new Promise((resolve, reject) => {
+    let stream;
+    let photo;
+    let failure;
+    photoStatus.textContent = 'กำลังเปิดกล้องและโหลดตัวตรวจรูป…';
+    take.disabled = true;
+    capture.showModal();
+    capture.addEventListener('close', () => {
+      stream?.getTracks().forEach(track => track.stop());
+      preview.srcObject = null;
+      take.onclick = null;
+      if (failure) reject(failure);
+      else resolve(photo);
+    }, { once: true });
+    Promise.all([
+      navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { exact: 'user' } } })
+        .then(value => {
+          if (!capture.open) { value.getTracks().forEach(track => track.stop()); return; }
+          stream = value;
+          preview.srcObject = value;
+          return preview.play();
+        }),
+      getFaceDetector(),
+    ]).then(([, detector]) => {
+      if (!capture.open) return;
+      photoStatus.textContent = '';
+      take.disabled = false;
+      take.onclick = () => {
+        if (!preview.videoWidth) return;
+        try {
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, 480 / Math.max(preview.videoWidth, preview.videoHeight));
+          canvas.width = Math.round(preview.videoWidth * scale);
+          canvas.height = Math.round(preview.videoHeight * scale);
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          context.drawImage(preview, 0, 0, canvas.width, canvas.height);
+          const hint = inspectSelfie(canvas, context, detector);
+          if (hint) { photoStatus.textContent = hint; return; }
+          photo = canvas.toDataURL('image/jpeg', .72).split(',')[1];
+          capture.close();
+        } catch {
+          photoStatus.textContent = 'ยังตรวจรูปไม่ได้ กรุณาลองถ่ายใหม่';
+        }
+      };
+    }).catch(() => {
+      if (!capture.open) return;
+      failure = new Error('เปิดกล้องหน้าหรือระบบตรวจรูปไม่สำเร็จ กรุณาตรวจสิทธิ์กล้องและการเชื่อมต่อ');
+      capture.close();
+    });
+  });
+}
+
+function readLocation() {
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(
+      ({coords}) => resolve({latitude:coords.latitude, longitude:coords.longitude, accuracy:coords.accuracy}),
+      () => reject(new Error('อ่านตำแหน่งไม่ได้ กรุณาอนุญาตตำแหน่งและลองใหม่')),
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+    );
+  });
+}
 function greetEmployee(employee) {
   greeting.textContent = employee.payroll_group === 'office' ? 'สวัสดีทีมออฟฟิศ ☀️' : 'สวัสดีทีมหน้าร้าน ☀️';
 }
@@ -187,12 +362,16 @@ attendance.addEventListener('click', async event => {
   buttons.forEach(item => { item.disabled = true; });
   const key = pending.get(action) || crypto.randomUUID();
   pending.set(action, key);
-  status.textContent = 'กำลังบันทึก…';
   try {
+    status.textContent = 'กำลังอ่านตำแหน่ง…';
+    const location = await readLocation();
+    const selfie = await takeFreshSelfie();
+    if (!selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
+    status.textContent = 'กำลังบันทึก…';
     const result = await fetch('/api/staging/attendance', {
       method: 'POST',
-      headers: { Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'text/plain' },
-      body: action + ' ' + key,
+      headers: { Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, key, ...location, selfie }),
     });
     if (result.ok) {
       const { event: saved } = await result.json();
@@ -203,10 +382,18 @@ attendance.addEventListener('click', async event => {
       pending.delete(action);
       status.textContent = 'บันทึกไม่ได้ กรุณาเช็กอินก่อนเช็กเอาต์ หรือรายการนี้บันทึกไปแล้ว';
     } else {
-      status.textContent = 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
+      const { error } = await result.json();
+      const messages = {
+        outside_branch: 'อยู่นอกรัศมีสาขา กรุณาเข้าใกล้จุดลงเวลาแล้วลองใหม่',
+        gps_accuracy_required: 'ตำแหน่งยังคลาดเคลื่อน กรุณาไปจุดที่เปิดโล่งแล้วลองใหม่',
+        branch_gps_unavailable: 'ยังไม่ได้ตั้งพิกัดสำหรับสาขานี้',
+        selfie_required: 'ระบบยังรับรูปไม่สำเร็จ กรุณาถ่ายใหม่',
+        line_login_required: 'กรุณาตรวจบัญชี LINE อีกครั้ง',
+      };
+      status.textContent = messages[error] || 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
     }
-  } catch {
-    status.textContent = 'ยังยืนยันผลไม่ได้ กรุณาลองอีกครั้ง';
+  } catch (error) {
+    status.textContent = error instanceof TypeError ? 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง' : error.message;
   } finally {
     buttons.forEach(item => { item.disabled = false; });
   }
