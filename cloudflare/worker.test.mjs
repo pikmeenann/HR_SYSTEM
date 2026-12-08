@@ -80,17 +80,19 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0001_attendance_foundation.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO database_environment VALUES(1,'staging'); INSERT INTO branches (branch_id,name) VALUES('TEST-OFFICE','Test'); INSERT INTO employees VALUES('TEST-001','mock-line','office','STAFF','TEST-OFFICE',1)");
   db.exec(readFileSync(new URL('./migrations/0003_staging_attendance_evidence.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0004_checkout_requests.sql', import.meta.url), 'utf8'));
+  db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
     LINE_LOGIN_CHANNEL_ID: '1234',
     HR_DB: { prepare(sql) {
       const statement = db.prepare(sql);
-      const wrap = (...args) => ({ first: async () => statement.get(...args), run: async () => statement.run(...args) });
+      const wrap = (...args) => ({ first: async () => statement.get(...args), all: async () => ({ results: statement.all(...args) }), run: async () => ({ meta: statement.run(...args) }) });
       return { ...wrap(), bind: wrap };
     } },
   };
-  t.mock.method(globalThis, 'fetch', async () => Response.json({
-    sub: 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
+  t.mock.method(globalThis, 'fetch', async (_url, options) => Response.json({
+    sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
   }));
   const write = (action, key, overrides = {}, evidence = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
     method: 'POST', headers: { Authorization: 'Bearer test-token' },
@@ -127,4 +129,23 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.mock.timers.setTime(Date.parse('2026-12-09T12:00:00Z'));
   assert.equal((await write('CHECK_OUT', '00000000-0000-0000-0000-000000000004')).status, 200);
   assert.equal((await write('CHECK_IN', checkIn, { HR_ENVIRONMENT: 'production' })).status, 404);
+  const api = (path, token, data) => worker.fetch(new Request('https://hr.example/api/staging/' + path, {
+    method: data ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token },
+    ...(data ? { body: JSON.stringify(data) } : {}),
+  }), { ...env, HR_RETAIL_MANAGER_CODES: 'TEST-MANAGER' });
+  t.mock.timers.setTime(Date.parse('2026-12-10T01:00:00Z'));
+  const forgotten = await write('CHECK_IN', '00000000-0000-0000-0000-000000000005');
+  const event = (await forgotten.json()).event;
+  t.mock.timers.setTime(Date.parse('2026-12-10T14:00:00Z'));
+  const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
+  assert.deepEqual(await submitted.json(), {decision:'PENDING'});
+  assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().n, 0);
+  assert.equal((await api('checkout-review', 'test-token')).status, 403);
+  assert.deepEqual((await (await api('checkout-review', 'manager-token')).json()).requests, []);
+  const decision = {id:event.event_id,decision:'APPROVED'};
+  assert.equal((await api('checkout-review', 'manager-token', decision)).status, 409);
+  assert.equal((await (await api('checkout-review', 'owner-token')).json()).requests[0].decision, 'PENDING');
+  assert.equal((await api('checkout-review', 'owner-token', decision)).status, 200);
+  assert.equal((await api('checkout-review', 'owner-token', decision)).status, 409);
+  assert.equal(db.prepare("SELECT recorded_at FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().recorded_at, '2026-12-10T12:00:00.000Z');
 });

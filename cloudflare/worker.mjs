@@ -66,6 +66,10 @@ async function readMyEmployee(request, env, operation) {
   ).bind(identity.sub).first();
   if (!employee) return response({ error: 'employee_access_required' }, 403);
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
+  if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee);
+  if (operation === 'review-list' || operation === 'review-checkout') {
+    return reviewCheckout(request, env, employee, operation === 'review-list');
+  }
   if (env.HR_ENVIRONMENT === 'staging' && employee.employee_code.startsWith('TEST-')) {
     const latest = await env.HR_DB.prepare(
       'SELECT action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
@@ -74,6 +78,67 @@ async function readMyEmployee(request, env, operation) {
     return response({ employee, openCheckIn });
   }
   return response({ employee });
+}
+
+async function requestCheckout(request, db, employee) {
+  if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-')) {
+    return response({ error: 'test_employee_required' }, 403);
+  }
+  const input = await request.json().catch(() => null);
+  const time = input?.checkoutTime;
+  const reason = typeof input?.reason === 'string' ? input.reason.trim() : '';
+  if (typeof time !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(time) || !reason || reason.length > 500) {
+    return response({ error: 'invalid_checkout_request' }, 400);
+  }
+  const end = Date.parse(time + ':00+07:00');
+  if (!Number.isFinite(end) || new Date(end + 7 * 3600000).toISOString().slice(0, 16) !== time || end > Date.now()) {
+    return response({ error: 'invalid_checkout_request' }, 400);
+  }
+  const latest = await db.prepare(
+    'SELECT event_id, action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
+  ).bind(employee.employee_code).first();
+  if (latest?.action !== 'CHECK_IN' || end <= Date.parse(latest.recorded_at)) {
+    return response({ error: 'shift_not_open_or_time_invalid' }, 409);
+  }
+  const checkedOut = new Date(end).toISOString();
+  await db.prepare(
+    "INSERT INTO checkout_requests (check_in_id, employee_code, requested_checkout_at, reason, requested_at) SELECT ?, ?, ?, ?, ? " +
+    "WHERE ? = (SELECT event_id FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1) " +
+    "ON CONFLICT (check_in_id) DO NOTHING"
+  ).bind(latest.event_id, employee.employee_code, checkedOut, reason, new Date().toISOString(),
+    latest.event_id, employee.employee_code).run();
+  const saved = await db.prepare('SELECT decision FROM checkout_requests WHERE check_in_id = ?')
+    .bind(latest.event_id).first();
+  return saved ? response({ decision: saved.decision }) : response({ error: 'shift_not_open_or_time_invalid' }, 409);
+}
+
+async function reviewCheckout(request, env, viewer, list) {
+  const owner = viewer.role === 'OWNER';
+  const retailManager = viewer.role === 'MANAGER' &&
+    String(env.HR_RETAIL_MANAGER_CODES ?? '').split(',').map(code => code.trim()).includes(viewer.employee_code);
+  if (!viewer.employee_code.startsWith('TEST-') || (!owner && !retailManager)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const db = env.HR_DB;
+  if (list) {
+    const { results } = await db.prepare(
+      "SELECT r.check_in_id, r.employee_code, r.requested_checkout_at, r.reason, r.decision " +
+      "FROM checkout_requests r JOIN employees e ON e.employee_code = r.employee_code " +
+      "WHERE (? = 1 OR e.payroll_group = 'retail') ORDER BY r.requested_at DESC LIMIT 100"
+    ).bind(owner ? 1 : 0).all();
+    return response({ requests: results });
+  }
+  const data = await request.json().catch(() => null);
+  if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
+    return response({ error: 'invalid_review' }, 400);
+  }
+  const result = await db.prepare(
+    "UPDATE checkout_requests SET decision = ?, reviewed_by = ?, reviewed_at = ? WHERE check_in_id = ? AND decision = 'PENDING' " +
+    "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = checkout_requests.employee_code AND (? = 1 OR e.payroll_group = 'retail')) " +
+    "AND (? = 'REJECTED' OR check_in_id = (SELECT event_id FROM attendance_events WHERE employee_code = checkout_requests.employee_code " +
+    "ORDER BY recorded_at DESC, rowid DESC LIMIT 1))"
+  ).bind(data.decision, viewer.employee_code, new Date().toISOString(), data.id, owner ? 1 : 0, data.decision).run();
+  return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
 async function recordTestAttendance(request, db, employee) {
@@ -234,6 +299,12 @@ function liffPage(env) {
       <button class="checkout" id="still-working" type="button">ยังทำงานอยู่</button>
       <p class="hint">ถ้าออกจากสาขาแล้ว ให้แจ้งหัวหน้าพร้อมเวลาออกจริง</p>
     </div>
+    <form id="manual-checkout">
+      <h3>ลืมเช็กเอาต์</h3>
+      <label>เวลาออกจริง (เวลาไทย) <input type="datetime-local" name="time" required></label>
+      <label>เหตุผล <input name="reason" maxlength="500" required></label>
+      <button type="submit">ส่งให้หัวหน้าตรวจ</button>
+    </form>
     <div class="actions">
       <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
@@ -243,6 +314,10 @@ function liffPage(env) {
     <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
   </form>
+  <section class="card" id="checkout-review" hidden>
+    <h2>คำขอแก้เวลาออกงาน</h2>
+    <div id="review-list"></div>
+  </section>
   <dialog id="capture">
     <h2>ถ่ายเซลฟี่ด้วยกล้องหน้า</h2>
     <p>มองตรง เห็นตาทั้งสองข้าง และให้ใบหน้าอยู่ครบในภาพ</p>
@@ -271,6 +346,75 @@ renew.addEventListener('click', () => {
 const pair = document.getElementById('pair');
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
+const manual = document.getElementById('manual-checkout');
+const review = document.getElementById('checkout-review');
+const reviewList = document.getElementById('review-list');
+const formatThaiTime = (time) => new Date(time).toLocaleString('th-TH', {timeZone: 'Asia/Bangkok'});
+const requestHeaders = () => ({Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json'});
+manual.hidden = true;
+manual.addEventListener('submit', async event => {
+  event.preventDefault();
+  const submit = manual.querySelector('button');
+  submit.disabled = true;
+  try {
+    const result = await fetch('/api/staging/checkout-request', {
+      method: 'POST', headers: requestHeaders(),
+      body: JSON.stringify({checkoutTime: manual.elements.time.value, reason: manual.elements.reason.value}),
+    });
+    const data = await result.json();
+    const outcomes = {PENDING:'ส่งแล้ว รอหัวหน้าตรวจ', APPROVED:'คำขอนี้อนุมัติแล้ว', REJECTED:'คำขอนี้ถูกปฏิเสธ'};
+    status.textContent = result.ok ? outcomes[data.decision] : 'ส่งคำขอไม่ได้ ตรวจเวลาออกและเหตุผลอีกครั้ง';
+    if (result.ok) manual.reset();
+  } catch {
+    status.textContent = 'ส่งคำขอไม่สำเร็จ กรุณาลองอีกครั้ง';
+  } finally {
+    submit.disabled = false;
+  }
+});
+
+async function loadCheckoutReview() {
+  const result = await fetch('/api/staging/checkout-review', {headers: requestHeaders()});
+  if (!result.ok) return;
+  const { requests } = await result.json();
+  review.hidden = false;
+  reviewList.replaceChildren();
+  if (!requests.length) reviewList.textContent = 'ยังไม่มีคำขอ';
+  for (const row of requests) {
+    const card = document.createElement('article');
+    card.className = 'card';
+    const title = document.createElement('strong');
+    title.textContent = 'พนักงานระบุเวลาเอง · ลืมเช็กเอาต์';
+    const details = document.createElement('p');
+    const states = {PENDING:'รอตรวจ', APPROVED:'อนุมัติแล้ว', REJECTED:'ปฏิเสธแล้ว'};
+    details.textContent = row.employee_code + ' · ' + formatThaiTime(row.requested_checkout_at) +
+      ' · ' + row.reason + ' · ' + states[row.decision];
+    card.append(title, details);
+    if (row.decision === 'PENDING') {
+      for (const [decision, label] of [['APPROVED', 'อนุมัติ'], ['REJECTED', 'ปฏิเสธ']]) {
+        const control = document.createElement('button');
+        control.type = 'button';
+        control.textContent = label;
+        control.onclick = async () => {
+          if (!window.confirm(label + 'คำขอนี้?')) return;
+          control.disabled = true;
+          try {
+            const changed = await fetch('/api/staging/checkout-review', {
+              method: 'POST', headers: requestHeaders(), body: JSON.stringify({ id: row.check_in_id, decision }),
+            });
+            status.textContent = changed.ok ? 'บันทึกผลตรวจแล้ว' : 'บันทึกผลไม่ได้ อาจมีการลงเวลาแล้ว';
+            await loadCheckoutReview();
+          } catch {
+            status.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
+          } finally {
+            control.disabled = false;
+          }
+        };
+        card.append(control);
+      }
+    }
+    reviewList.append(card);
+  }
+}
 const reminder = document.getElementById('checkout-reminder');
 let reminderTimer;
 let dismissedCheckIn;
@@ -279,6 +423,7 @@ let openCheckIn;
 function setOpenCheckIn(value) {
   clearTimeout(reminderTimer);
   openCheckIn = value;
+  manual.hidden = !value;
   reminder.hidden = true;
   if (!openCheckIn || dismissedCheckIn === openCheckIn) return;
   const elapsed = Date.now() - Date.parse(openCheckIn);
@@ -509,6 +654,7 @@ button.addEventListener('click', async () => {
       const { employee, openCheckIn } = await result.json();
       greetEmployee(employee);
       setOpenCheckIn(openCheckIn);
+      if (['OWNER', 'MANAGER'].includes(employee.role)) await loadCheckoutReview();
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
@@ -539,9 +685,13 @@ export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
-    const operation = (request.method === 'POST' && env.HR_ENVIRONMENT === 'staging')
-      ? new Map([['/api/staging/pair', 'pair'], ['/api/staging/attendance', 'attendance']]).get(path)
-      : undefined;
+    const operation = env.HR_ENVIRONMENT === 'staging' ? new Map([
+      ['POST /api/staging/pair', 'pair'],
+      ['POST /api/staging/attendance', 'attendance'],
+      ['POST /api/staging/checkout-request', 'checkout-request'],
+      ['GET /api/staging/checkout-review', 'review-list'],
+      ['POST /api/staging/checkout-review', 'review-checkout'],
+    ]).get(request.method + ' ' + path) : undefined;
     if (!operation && (request.method !== 'GET' || !['/healthz', '/api/me'].includes(path))) {
       return new Response(null, { status: 404 });
     }
