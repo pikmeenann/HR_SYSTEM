@@ -67,6 +67,10 @@ async function readMyEmployee(request, env, operation) {
   const employee = await env.HR_DB.prepare(
     'SELECT employee_code, payroll_group, role, home_branch_id FROM employees WHERE line_user_id = ? AND active = 1'
   ).bind(identity.sub).first();
+  if (operation === 'registration' || operation === 'registration-options') {
+    if (employee) return response({ error: 'already_employee' }, 409);
+    return applicationRequest(request, env.HR_DB, identity.sub, operation);
+  }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
   if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee);
@@ -92,6 +96,73 @@ async function readMyEmployee(request, env, operation) {
     return response({ employee, openCheckIn, latestAttendance: latest ?? null, officeSchedule });
   }
   return response({ employee });
+}
+
+async function applicationRequest(request, db, subject, operation) {
+  const existing = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
+    .bind(subject).first();
+  if (existing) return response({ application: existing });
+  if (operation === 'registration-options') {
+    const { results } = await db.prepare(
+      'SELECT option_id, label FROM registration_options WHERE active = 1 ORDER BY display_order, option_id'
+    ).all();
+    return response({ options: results });
+  }
+  const reader = request.body?.getReader();
+  if (!reader) return response({ error: 'invalid_application' }, 400);
+  let length = 0;
+  let body = '';
+  const decoder = new TextDecoder();
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    length += value.length;
+    if (length > 1020000) {
+      await reader.cancel();
+      return response({ error: 'document_too_large' }, 413);
+    }
+    body += decoder.decode(value, { stream: true });
+  }
+  let data;
+  try { data = JSON.parse(body + decoder.decode()); }
+  catch { return response({ error: 'invalid_application' }, 400); }
+  const clean = (value) => typeof value === 'string' ? value.trim() : '';
+  const firstName = clean(data?.firstName);
+  const lastName = clean(data?.lastName);
+  const nickname = clean(data?.nickname);
+  const birthDate = clean(data?.birthDate);
+  const gender = clean(data?.gender);
+  const option = clean(data?.option);
+  if (![firstName, lastName, nickname].every(value => value && value.length <= 100) ||
+      (gender && !['man', 'woman', 'another'].includes(gender)) ||
+      !['id_card', 'passport'].includes(data?.documentType) || !option || option.length > 100) {
+    return response({ error: 'invalid_application' }, 400);
+  }
+  const birth = new Date(birthDate + 'T00:00:00Z');
+  if (birthDate && (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || !Number.isFinite(birth.getTime()) ||
+      birth.toISOString().slice(0, 10) !== birthDate || birthDate > bangkokWorkDate(new Date()))) {
+    return response({ error: 'invalid_birth_date' }, 400);
+  }
+  const base64 = data.documentBase64;
+  if (typeof base64 !== 'string' || base64.length > 1000000) return response({ error: 'document_too_large' }, 413);
+  let decoded;
+  try { decoded = atob(base64); } catch { return response({ error: 'invalid_document' }, 400); }
+  const bytes = Uint8Array.from(decoded, value => value.charCodeAt(0));
+  const mime = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? 'image/jpeg'
+    : decoded.startsWith(String.fromCharCode(137) + 'PNG' + String.fromCharCode(13,10,26,10)) ? 'image/png'
+    : decoded.startsWith('%PDF-') ? 'application/pdf' : null;
+  if (!mime) return response({ error: 'invalid_document' }, 400);
+
+  await db.prepare(
+    "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at) " +
+    "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
+    "AND NOT EXISTS (SELECT 1 FROM employees WHERE line_user_id = ? AND active = 1) ON CONFLICT(line_user_id) DO NOTHING"
+  ).bind(crypto.randomUUID(), subject, firstName, lastName, nickname, birthDate || null,
+    birthDate && data.birthdayGreeting === true ? 1 : 0, gender || null, option, data.documentType, mime,
+    bytes.buffer, new Date().toISOString(), option, subject).run();
+  const saved = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
+    .bind(subject).first();
+  return saved ? response({ application: saved }) : response({ error: 'invalid_branch_option' }, 409);
 }
 
 async function requestCheckout(request, db, employee) {
@@ -288,6 +359,9 @@ function liffPage(env) {
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
   #renew-session { margin-top: 10px; }
   #status:not(:empty) { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: #eef6e8; overflow-wrap: anywhere; }
+  #registration label { display: block; margin: 12px 0; }
+  #registration input:not([type="checkbox"]), #registration select { display: block; min-height: 44px; width: 100%; padding: 8px; border: 1px solid #9caf99; border-radius: 10px; font: inherit; }
+  #registration input[type="checkbox"] { min-height: auto; }
   #pair input { display: block; width: 100%; margin: 6px 0 10px; border: 1px solid #9caf99; padding: 8px 10px; }
 </style>
 </head>
@@ -332,6 +406,23 @@ function liffPage(env) {
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
     </div>
   </section>
+  <form class="card" id="registration" hidden>
+    <h2>สมัครพนักงานใหม่</h2>
+    <p class="hint">หน้านี้ใช้ข้อมูลและเอกสารจำลองสำหรับทดสอบเท่านั้น เพิ่มบัญชีธนาคารภายหลังได้</p>
+    <label>ชื่อ <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
+    <label>นามสกุล <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
+    <label>ชื่อเล่น <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
+    <label>วันเดือนปีเกิด (ไม่บังคับ) <input name="birthDate" type="date" autocomplete="bday"></label>
+    <label><input name="birthdayGreeting" type="checkbox"> แสดงคำอวยพรเมื่อฉันเช็กอินในวันเกิด</label>
+    <label>เพศ (ไม่บังคับ)
+      <select name="gender"><option value="">ไม่ระบุ</option><option value="man">ชาย</option><option value="woman">หญิง</option><option value="another">เพศอื่น / นอนไบนารี</option></select>
+    </label>
+    <label>สาขาที่สมัคร <select name="option" required></select></label>
+    <label>ประเภทเอกสาร <select name="documentType" required><option value="">เลือกประเภท</option><option value="id_card">บัตรประชาชน</option><option value="passport">พาสปอร์ต</option></select></label>
+    <label>แนบเอกสารจำลอง <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
+    <p class="hint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
+    <button type="submit">ส่งใบสมัคร</button>
+  </form>
   <form class="card" id="pair" hidden>
     <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
@@ -425,6 +516,62 @@ renew.addEventListener('click', () => {
   }
 });
 const pair = document.getElementById('pair');
+const registration = document.getElementById('registration');
+const applicationStatus = { PENDING: 'ส่งใบสมัครแล้ว รอตรวจ', APPROVED: 'ใบสมัครได้รับอนุมัติแล้ว', REJECTED: 'ใบสมัครไม่ผ่านการอนุมัติ' };
+
+async function showRegistration() {
+  const result = await fetch('/api/staging/registration', {headers: requestHeaders()});
+  if (!result.ok) throw new Error('registration unavailable');
+  const data = await result.json();
+  if (data.application) {
+    registration.hidden = true;
+    status.textContent = applicationStatus[data.application.status];
+    return;
+  }
+  if (!data.options.length) {
+    status.textContent = 'ยังไม่มีสาขาเปิดรับสมัคร กรุณาติดต่อผู้ดูแล';
+    return;
+  }
+  registration.elements.option.replaceChildren(new Option('เลือกสาขา', ''));
+  for (const item of data.options) registration.elements.option.add(new Option(item.label, item.option_id));
+  registration.hidden = false;
+  status.textContent = 'ยืนยัน LINE แล้ว กรอกใบสมัครได้เลย';
+}
+registration.addEventListener('submit', async event => {
+  event.preventDefault();
+  const fields = registration.elements;
+  const file = fields.document.files[0];
+  if (!file || file.size > 750000) {
+    status.textContent = 'กรุณาเลือกเอกสารขนาดไม่เกิน 750 KB';
+    return;
+  }
+  const submit = registration.querySelector('button');
+  submit.disabled = true;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    const result = await fetch('/api/staging/registration', {
+      method: 'POST', headers: requestHeaders(),
+      body: JSON.stringify({
+        firstName: fields.firstName.value, lastName: fields.lastName.value, nickname: fields.nickname.value,
+        birthDate: fields.birthDate.value, birthdayGreeting: fields.birthdayGreeting.checked,
+        gender: fields.gender.value, option: fields.option.value, documentType: fields.documentType.value,
+        documentBase64: btoa(binary),
+      }),
+    });
+    const data = await result.json();
+    if (!result.ok) {
+      status.textContent = 'ส่งใบสมัครไม่ได้ ตรวจวันเกิด สาขา และประเภทไฟล์ แล้วลองอีกครั้ง';
+      return;
+    }
+    registration.reset();
+    registration.hidden = true;
+    status.textContent = applicationStatus[data.application.status];
+  } catch {
+    status.textContent = 'ยังยืนยันการส่งไม่ได้ กดส่งอีกครั้งเพื่อตรวจผล';
+  } finally { submit.disabled = false; }
+});
 const attendance = document.getElementById('test-attendance');
 const pending = new Map();
 const officeWorkday = document.getElementById('office-workday');
@@ -764,8 +911,8 @@ button.addEventListener('click', async () => {
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
     }
     else if (result.status === 403) {
-      status.textContent = 'ยืนยัน LINE แล้ว กรุณาใส่รหัสผูกบัญชีทดสอบ';
       pair.hidden = false;
+      await showRegistration();
     }
     else if (result.status === 401) {
       renew.hidden = liff.isInClient();
@@ -791,6 +938,8 @@ export default {
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
     const operation = env.HR_ENVIRONMENT === 'staging' ? new Map([
       ['POST /api/staging/pair', 'pair'],
+      ['GET /api/staging/registration', 'registration-options'],
+      ['POST /api/staging/registration', 'registration'],
       ['POST /api/staging/attendance', 'attendance'],
       ['POST /api/staging/checkout-request', 'checkout-request'],
       ['GET /api/staging/checkout-review', 'review-list'],

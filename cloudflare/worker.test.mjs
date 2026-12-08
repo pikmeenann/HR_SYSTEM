@@ -81,6 +81,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec("INSERT INTO database_environment VALUES(1,'staging'); INSERT INTO branches (branch_id,name) VALUES('TEST-OFFICE','Test'); INSERT INTO employees VALUES('TEST-001','mock-line','office','STAFF','TEST-OFFICE',1)");
   db.exec(readFileSync(new URL('./migrations/0003_staging_attendance_evidence.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0004_checkout_requests.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0005_employee_applications.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
@@ -92,7 +93,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     } },
   };
   t.mock.method(globalThis, 'fetch', async (_url, options) => Response.json({
-    sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
+    sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line', 'applicant-token': 'applicant-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
   }));
   const write = (action, key, overrides = {}, evidence = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
     method: 'POST', headers: { Authorization: 'Bearer test-token' },
@@ -144,6 +145,19 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(status.officeSchedule.endTime, '16:30');
   assert.equal(status.officeSchedule.breakMinutes, 60);
   assert.equal(status.latestAttendance.action, 'CHECK_IN');
+  const registration = await (await api('registration', 'applicant-token')).json();
+  assert.deepEqual(registration.options.slice(0, 4).map(option => option.option_id),
+    ['test-office-sf', 'test-office-pikmee', 'TEST-P CL', 'TEST-P LP']);
+  const application = {
+    firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office-sf',
+    documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
+  };
+  assert.equal((await api('registration', 'applicant-token', { ...application, birthDate: '2026-02-30' })).status, 400);
+  const applied = await (await api('registration', 'applicant-token', application)).json();
+  assert.equal(applied.application.status, 'PENDING');
+  assert.deepEqual(await (await api('registration', 'applicant-token', application)).json(), applied);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM employee_applications').get().count, 1);
+  assert.deepEqual(Object.keys(applied.application).sort(), ['application_id', 'status']);
   const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
   assert.deepEqual(await submitted.json(), {decision:'PENDING'});
   assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().n, 0);
