@@ -210,13 +210,16 @@ async function readMySchedule(request, db, employee) {
   if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
   }
-  const month = new URL(request.url).searchParams.get('month') ?? bangkokWorkDate(new Date()).slice(0, 7);
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return response({ error: 'invalid_work_month' }, 400);
+  const selected = new URL(request.url).searchParams.get('month');
+  if (selected !== null && !/^\d{4}-(0[1-9]|1[0-2])$/.test(selected)) return response({ error: 'invalid_work_month' }, 400);
+  const period = payrollWindow(employee.payroll_group, selected === null ? bangkokWorkDate(new Date()) : selected + '-01');
+  const { startDate, endDate } = period;
+  const month = endDate.slice(0, 7);
   const { results } = await db.prepare(
     'SELECT s.work_date, s.kind, s.starts_at, s.ends_at, s.break_minutes, b.name AS branch_name ' +
     'FROM published_shifts s JOIN branches b ON b.branch_id = s.branch_id ' +
     'WHERE s.employee_code = ? AND s.work_date BETWEEN ? AND ? ORDER BY s.starts_at'
-  ).bind(employee.employee_code, month + '-01', month + '-31').all();
+  ).bind(employee.employee_code, startDate, endDate).all();
   const published = new Map();
   for (const row of results) {
     if (!published.has(row.work_date)) published.set(row.work_date, []);
@@ -226,12 +229,11 @@ async function readMySchedule(request, db, employee) {
   const { results: leaves } = await db.prepare(
     "SELECT start_date, end_date FROM leave_requests WHERE employee_code = ? AND status = 'APPROVED' " +
     'AND start_date <= ? AND end_date >= ?'
-  ).bind(employee.employee_code, month + '-31', month + '-01').all();
-  if (!office && !published.size && !leaves.length) return response({ month, days: [], source: 'unpublished' });
+  ).bind(employee.employee_code, endDate, startDate).all();
   const days = [];
-  const day = new Date(month + '-01T00:00:00Z');
+  const day = new Date(startDate + 'T00:00:00Z');
   let calendarUnavailable = false;
-  while (day.toISOString().slice(0, 7) === month) {
+  while (day.toISOString().slice(0, 10) <= endDate) {
     const workDate = day.toISOString().slice(0, 10);
     const assignments = published.get(workDate);
     if (leaves.some(leave => leave.start_date <= workDate && leave.end_date >= workDate)) {
@@ -257,10 +259,9 @@ async function readMySchedule(request, db, employee) {
     }
     day.setUTCDate(day.getUTCDate() + 1);
   }
-  if (published.size) return response({ month, days, source: 'published' });
-  if (leaves.length) return response({ month, days, source: 'approved_leave' });
-  if (calendarUnavailable) return response({ month, days: [], source: 'calendar_unavailable' });
-  return response({ month, days, source: 'office_default' });
+  const source = published.size ? 'published' : leaves.length ? 'approved_leave' :
+    calendarUnavailable ? 'calendar_unavailable' : office ? 'office_default' : 'unpublished';
+  return response({ month, period, days, source });
 }
 
 async function publishShift(request, env, reviewer) {
@@ -861,15 +862,15 @@ function liffPage(env) {
       <option value="my" lang="my">မြန်မာ</option>
     </select>
   </div>
-  <header class="hero">
+  <header class="hero" id="welcome">
     <div>
       <h1 id="greeting">สวัสดีทีมของเรา ☀️</h1>
       <p id="welcome-note">ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
     </div>
     <span class="fruit" aria-hidden="true">🍓</span>
   </header>
-  <section class="card" aria-label="บัญชีและสถานะ">
-    <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
+  <section class="card" id="account-status" aria-label="บัญชีและสถานะ">
+    <button id="sign-in" type="button">เข้าสู่ระบบด้วย LINE</button>
     <p id="status" role="status"></p>
     <button id="renew-session" type="button" hidden>เข้าสู่ระบบ LINE ใหม่</button>
   </section>
@@ -956,9 +957,10 @@ function liffPage(env) {
   <section class="card" id="my-schedule" hidden>
     <h2>ตารางงานของฉัน</h2>
     <form id="my-schedule-form">
-      <label>เดือน <input type="month" name="month"></label>
-      <button type="submit">ดูตารางงาน</button>
+      <label>เดือนปิดรอบ <input type="month" name="month"></label>
+      <button type="submit">ดูรอบนี้</button>
     </form>
+    <p id="my-schedule-period"></p>
     <p id="my-schedule-status" role="status"></p>
     <div class="calendar-scroll" id="my-schedule-days"></div>
     <p id="my-schedule-day" aria-live="polite"></p>
@@ -1063,7 +1065,7 @@ const welcome = {
       'เริ่มวันใหม่ด้วยรอยยิ้ม ขอให้วันนี้งานราบรื่นนะ 🌼',
       'ขอบคุณที่มาช่วยกันวันนี้ ขอให้มีเรื่องดี ๆ ระหว่างวันนะ 💚',
     ],
-    checkAccount: 'ตรวจบัญชี LINE', in: 'เช็กอินจำลอง', out: 'เช็กเอาต์จำลอง',
+    checkAccount: 'เข้าสู่ระบบด้วย LINE', in: 'เช็กอินจำลอง', out: 'เช็กเอาต์จำลอง',
   },
   lo: {
     team: { general: 'ສະບາຍດີທີມຂອງເຮົາ', office: 'ສະບາຍດີທີມຫ້ອງການ', retail: 'ສະບາຍດີທີມໜ້າຮ້ານ' },
@@ -1072,7 +1074,7 @@ const welcome = {
       'ເລີ່ມມື້ໃໝ່ດ້ວຍຮອຍຍິ້ມ ຂໍໃຫ້ວຽກມື້ນີ້ລາບລື່ນ 🌼',
       'ຂອບໃຈທີ່ມາຊ່ວຍກັນມື້ນີ້ ຂໍໃຫ້ພົບເລື່ອງດີໆ ຕະຫຼອດມື້ 💚',
     ],
-    checkAccount: 'ກວດບັນຊີ LINE', in: 'ລົງເວລາເຂົ້າ (ທົດລອງ)', out: 'ລົງເວລາອອກ (ທົດລອງ)',
+    checkAccount: 'ເຂົ້າລະບົບດ້ວຍ LINE', in: 'ລົງເວລາເຂົ້າ (ທົດລອງ)', out: 'ລົງເວລາອອກ (ທົດລອງ)',
   },
   my: {
     team: { general: 'အသင်းသားအားလုံး မင်္ဂလာပါ', office: 'ရုံးအဖွဲ့ မင်္ဂလာပါ', retail: 'ဆိုင်အဖွဲ့ မင်္ဂလာပါ' },
@@ -1081,7 +1083,7 @@ const welcome = {
       'နေ့သစ်ကို အပြုံးနဲ့ စတင်လိုက်ပါ။ ဒီနေ့ အလုပ်အဆင်ပြေပါစေ 🌼',
       'ဒီနေ့ အတူတူ ကူညီလုပ်ကိုင်ပေးလို့ ကျေးဇူးတင်ပါတယ်။ ကောင်းတဲ့အရာလေးတွေ ကြုံတွေ့ပါစေ 💚',
     ],
-    checkAccount: 'LINE အကောင့် စစ်ဆေးရန်', in: 'အလုပ်ဝင်ချိန် (စမ်းသပ်)', out: 'အလုပ်ဆင်းချိန် (စမ်းသပ်)',
+    checkAccount: 'LINE ဖြင့် ဝင်ရန်', in: 'အလုပ်ဝင်ချိန် (စမ်းသပ်)', out: 'အလုပ်ဆင်းချိန် (စမ်းသပ်)',
   },
 };
 let selectedLanguage;
@@ -1495,27 +1497,30 @@ async function loadMySchedule() {
   const status = document.getElementById('my-schedule-status');
   const list = document.getElementById('my-schedule-days');
   const detail = document.getElementById('my-schedule-day');
+  const periodLabel = document.getElementById('my-schedule-period');
   button.disabled = true;
   list.replaceChildren();
   detail.textContent = '';
+  periodLabel.textContent = '';
   status.textContent = 'กำลังโหลดตารางงาน…';
   try {
     const selected = myScheduleForm.elements.month.value;
     const result = await fetch('/api/staging/my-schedule' + (selected ? '?month=' + encodeURIComponent(selected) : ''),
       {headers: requestHeaders()});
     if (!result.ok) throw new Error();
-    const { month, days, source } = await result.json();
+    const { month, period, days, source } = await result.json();
     myScheduleForm.elements.month.value = month;
+    periodLabel.textContent = formatThaiDate(period.startDate) + ' ถึง ' + formatThaiDate(period.endDate);
     status.textContent = {
       office_default: 'กะประจำออฟฟิศ · วันอาทิตย์ที่เข้าพิเศษต้องจัดกะเพิ่มเติม',
-      unpublished: 'ยังไม่มีตารางงานที่ประกาศสำหรับเดือนนี้',
-      calendar_unavailable: 'ยังไม่มีปฏิทินวันหยุดบริษัทของเดือนนี้',
-      approved_leave: 'มีใบลาที่อนุมัติแล้วในเดือนนี้',
+      unpublished: 'ยังไม่มีตารางงานที่ประกาศสำหรับรอบนี้',
+      calendar_unavailable: 'ข้อมูลวันหยุดบริษัทของรอบนี้ยังไม่ครบ',
+      approved_leave: 'มีใบลาที่อนุมัติแล้วในรอบนี้',
       published: 'แสดงกะที่ประกาศแล้ว · วันที่ยังไม่มีประกาศอาจแสดงกะประจำออฟฟิศ',
     }[source];
     if (days.length) {
       const byDate = new Map(days.map(day => [day.workDate, day]));
-      list.append(buildMonthGrid(month, 'ปฏิทินตารางงาน', (date, number) => {
+      list.append(buildDateGrid(period.startDate, period.endDate, 'ปฏิทินตารางงานตามรอบ', (date, number) => {
         const day = byDate.get(date);
         const label = {
           standard: day.startTime + '–' + day.endTime,
@@ -1529,7 +1534,7 @@ async function loadMySchedule() {
         const tile = document.createElement('button');
         tile.type = 'button';
         tile.className = day.kind === 'standard' ? 'menu-tile' : 'checkout';
-        tile.textContent = number;
+        tile.textContent = number + '/' + Number(date.slice(5, 7));
         const time = document.createElement('small');
         time.textContent = label;
         tile.append(time);
@@ -1582,7 +1587,7 @@ exportForm.addEventListener('submit', async event => {
     button.disabled = false;
   }
 });
-function buildMonthGrid(month, label, renderDay) {
+function buildDateGrid(startDate, endDate, label, renderDay) {
   const table = document.createElement('table');
   table.className = 'attendance-calendar';
   table.setAttribute('aria-label', label);
@@ -1594,10 +1599,10 @@ function buildMonthGrid(month, label, renderDay) {
     header.append(cell);
   }
   const body = table.createTBody();
-  const date = new Date(month + '-01T00:00:00Z');
+  const date = new Date(startDate + 'T00:00:00Z');
   let row = body.insertRow();
   for (let i = 0; i < (date.getUTCDay() + 6) % 7; i++) row.insertCell();
-  while (date.toISOString().slice(0, 7) === month) {
+  while (date.toISOString().slice(0, 10) <= endDate) {
     if (row.cells.length === 7) row = body.insertRow();
     row.insertCell().append(renderDay(date.toISOString().slice(0, 10), date.getUTCDate()));
     date.setUTCDate(date.getUTCDate() + 1);
@@ -1611,7 +1616,9 @@ function renderAttendanceCalendar(month, days, selectedBranch) {
     if (selectedBranch && day.branch_id !== selectedBranch) continue;
     counts.set(day.work_date, (counts.get(day.work_date) ?? 0) + day.events);
   }
-  const table = buildMonthGrid(month, 'ปฏิทินลงเวลา', (day, number) => {
+  const [year, monthNumber] = month.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+  const table = buildDateGrid(month + '-01', month + '-' + lastDay, 'ปฏิทินลงเวลา', (day, number) => {
     const count = counts.get(day) ?? 0;
     const button = document.createElement('button');
     button.type = 'button';
@@ -2273,14 +2280,21 @@ pair.addEventListener('submit', async event => {
     submit.disabled = false;
   }
 });
-button.addEventListener('click', async () => {
+let liffReady;
+async function checkAccount(startLogin = false) {
+  if (button.disabled) return;
   button.disabled = true;
   renew.hidden = true;
   status.textContent = 'กำลังตรวจบัญชี…';
   try {
-    await liff.init({ liffId: ${JSON.stringify(env.HR_LIFF_ID)} });
+    liffReady ??= liff.init({ liffId: ${JSON.stringify(env.HR_LIFF_ID)} }).catch(error => {
+      liffReady = undefined;
+      throw error;
+    });
+    await liffReady;
     if (!liff.isLoggedIn()) {
-      liff.login();
+      status.textContent = '';
+      if (startLogin) liff.login();
       return;
     }
     const token = liff.getIDToken();
@@ -2289,12 +2303,18 @@ button.addEventListener('click', async () => {
     if (result.ok) {
       const { employee, openCheckIn, latestAttendance, officeSchedule, canManageStaff, canPreviewRoster, serverNow } = await result.json();
       serverClock = Number.isFinite(serverNow) ? { now: serverNow, started: performance.now() } : null;
-      greetEmployee(employee);
-      setOpenCheckIn(openCheckIn);
-      renderWorkday(officeSchedule, latestAttendance);
-      attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
-        employee.role !== 'STAFF';
+      const isOwner = employee.role === 'OWNER';
+      document.getElementById('welcome').hidden = isOwner;
+      document.getElementById('account-status').hidden = isOwner;
+      attendance.hidden = employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-') ||
+        !employee.home_branch_id.startsWith('TEST-');
+      if (!isOwner) greetEmployee(employee);
+      if (!attendance.hidden) {
+        setOpenCheckIn(openCheckIn);
+        renderWorkday(officeSchedule, latestAttendance);
+      }
       renderHrMenu(employee, canManageStaff, canPreviewRoster);
+      button.hidden = true;
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
     }
     else if (result.status === 403) {
@@ -2312,7 +2332,9 @@ button.addEventListener('click', async () => {
   } finally {
     button.disabled = false;
   }
-});
+}
+button.addEventListener('click', () => checkAccount(true));
+if (typeof liff !== 'undefined') void checkAccount();
 </script>
 </body>
 </html>`, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });

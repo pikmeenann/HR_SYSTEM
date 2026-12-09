@@ -111,7 +111,8 @@ test('staging attendance persists exactly one event per action and recovers retr
     } },
   };
   t.mock.method(globalThis, 'fetch', async (_url, options) => Response.json({
-    sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line', 'applicant-token': 'applicant-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
+    sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line', 'applicant-token': 'applicant-line',
+      'retail-token': 'retail-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
   }));
   const write = (action, key, overrides = {}, evidence = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
     method: 'POST', headers: { Authorization: 'Bearer test-token' },
@@ -160,6 +161,14 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await preview('owner-token')).status, 403);
   const schedule = await (await api('my-schedule?month=2026-12', 'test-token')).json();
   assert.equal(schedule.source, 'office_default');
+  assert.equal(schedule.days.at(0).workDate, '2026-11-26');
+  assert.equal(schedule.days.at(-1).workDate, '2026-12-25');
+  assert.equal(schedule.days.length, 30);
+  t.mock.timers.setTime(Date.parse('2026-12-25T17:00:00Z'));
+  const currentSchedule = await (await api('my-schedule', 'test-token')).json();
+  assert.equal(currentSchedule.month, '2027-01');
+  assert.equal(currentSchedule.days[0].workDate, '2026-12-26');
+  t.mock.timers.setTime(Date.parse('2026-12-09T12:00:00Z'));
   assert.deepEqual(schedule.days.find(day => day.workDate === '2026-12-07'), {
     kind: 'standard', workDate: '2026-12-07', startTime: '07:30', endTime: '16:30', breakMinutes: 60,
   });
@@ -213,7 +222,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.mock.timers.setTime(Date.parse('2027-01-01T03:00:00Z'));
   assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 1);
   for (const workDate of [acrossYears.start, acrossYears.end]) {
-    const schedule = await (await api('my-schedule?month=' + workDate.slice(0, 7), 'test-token')).json();
+    const schedule = await (await api('my-schedule?month=2027-01', 'test-token')).json();
     assert.equal(schedule.days.find(day => day.workDate === workDate).kind, 'leave');
     const dailyLeave = 'team-attendance?date=' + workDate;
     assert.deepEqual((await (await api(dailyLeave, 'owner-token')).json()).events.map(row => row.action), ['LEAVE']);
@@ -309,6 +318,10 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.ok(ownerStaff.every(person => !Object.hasOwn(person, 'line_user_id')));
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 409);
   assert.equal((await applicantCheckIn()).status, 200);
+  db.exec("INSERT INTO employees VALUES('TEST-RETAIL','retail-line','retail','STAFF','TEST-P CL',1)");
+  const retailSchedule = await (await api('my-schedule?month=2026-12', 'retail-token')).json();
+  assert.equal(retailSchedule.days[0].workDate, '2026-11-21');
+  assert.equal(retailSchedule.days.at(-1).workDate, '2026-12-20');
   const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
   assert.deepEqual(await submitted.json(), {decision:'PENDING'});
   assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().n, 0);
@@ -385,4 +398,38 @@ test('the welcome follows device and saved language while keeping the employee t
   assert.match(get('greeting').textContent, /ရုံးအဖွဲ့/);
   assert.match(get('welcome-note').textContent, /အပြုံး/);
   assert.deepEqual(saved, [['hr-welcome-language', 'my']]);
+});
+
+test('a signed-in LINE owner opens the management menu without an attendance prompt', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const page = await worker.fetch(new Request('https://hr.example/liff/'), {
+    HR_ENVIRONMENT: 'staging', HR_LIFF_ID: '1234-test',
+  });
+  const script = (await page.text()).match(/<script>([\s\S]+)<\/script>/)[1];
+  const elements = new Map();
+  const get = id => {
+    if (!elements.has(id)) elements.set(id, { addEventListener() {} });
+    return elements.get(id);
+  };
+  const calls = [];
+  runInNewContext(script + '\nrenderHrMenu = showMenu;', {
+    document: { getElementById: get, querySelector: get, querySelectorAll: () => [] },
+    navigator: { languages: ['th'] },
+    liff: {
+      async init() { calls.push('init'); },
+      isLoggedIn: () => true,
+      login() { calls.push('login'); },
+      getIDToken: () => 'owner-token',
+    },
+    async fetch(path, { headers }) {
+      calls.push([path, headers.Authorization]);
+      return Response.json({ employee: { role: 'OWNER', employee_code: 'TEST-OWNER' }, canManageStaff: true });
+    },
+    showMenu: (employee, canManageStaff) => calls.push([employee.role, canManageStaff]),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['init', ['/api/me', 'Bearer owner-token'], ['OWNER', true]]);
+  assert.equal(get('welcome').hidden, true);
+  assert.equal(get('test-attendance').hidden, true);
+  assert.equal(get('account-status').hidden, true);
 });
