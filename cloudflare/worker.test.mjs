@@ -257,6 +257,16 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.deepEqual([...new Set(month.days.map(row => row.branch_id))], ['TEST-OFFICE', 'TEST-P CL']);
   const managerMonth = await (await api(calendar, 'manager-token')).json();
   assert.deepEqual(managerMonth.days.map(row => [row.work_date, row.branch_id, row.events]), [['2026-12-10', 'TEST-P CL', 1]]);
+  const officeCalendar = calendar + '&group=office';
+  const retailCalendar = calendar + '&group=retail';
+  assert.equal((await api(officeCalendar, 'manager-token')).status, 403);
+  const officeCycle = await (await api(officeCalendar, 'owner-token')).json();
+  assert.deepEqual(officeCycle.period, { group: 'office', startDate: '2026-11-26', endDate: '2026-12-25' });
+  assert.deepEqual([...new Set(officeCycle.days.map(row => row.branch_id))], ['TEST-OFFICE']);
+  const retailCycle = await (await api(retailCalendar, 'owner-token')).json();
+  assert.deepEqual(retailCycle.period, { group: 'retail', startDate: '2026-11-21', endDate: '2026-12-20' });
+  assert.deepEqual(retailCycle.days.map(row => row.branch_id), ['TEST-P CL']);
+  assert.deepEqual((await (await api(daily + '&group=retail', 'owner-token')).json()).events.map(row => row.branch_id), ['TEST-P CL']);
   const history = await (await api('attendance-history?date=2026-12-10&employee_code=TEST-MANAGER', 'test-token')).json();
   assert.equal(history.period.startDate, '2026-11-26');
   assert.equal(history.period.endDate, '2026-12-25');
@@ -367,6 +377,15 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('attendance-history', 'test-token')).status, 200);
   assert.deepEqual(db.prepare('SELECT active FROM staff_access_history WHERE employee_code = ? ORDER BY rowid')
     .all('TEST-001').map(row => row.active), [0, 1]);
+  const managerDirectory = await (await api('staff-directory', 'manager-token')).json();
+  assert.deepEqual(managerDirectory.legacyEmployees, []);
+  const ownerDirectory = await (await api('staff-directory', 'owner-token')).json();
+  assert.deepEqual(ownerDirectory.legacyEmployees, []);
+  db.exec("UPDATE legacy_roster_reviewer SET employee_code='TEST-OWNER', line_user_id='owner-line' WHERE id=1");
+  const ownerWithLegacy = await (await api('staff-directory', 'owner-token')).json();
+  assert.deepEqual(ownerWithLegacy.legacyEmployees.map(row => [row.employee_code, row.branch_name, row.active]),
+    [['LEGACY-1', 'สำนักงานใหญ่', 1]]);
+  assert.ok(!ownerWithLegacy.employees.some(row => row.employee_code === 'LEGACY-1'));
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
