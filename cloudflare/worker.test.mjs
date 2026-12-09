@@ -113,7 +113,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   };
   t.mock.method(globalThis, 'fetch', async (_url, options) => Response.json({
     sub: { 'owner-token': 'owner-line', 'manager-token': 'manager-line', 'applicant-token': 'applicant-line',
-      'retail-token': 'retail-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
+      'retail-token': 'retail-line', 'manager-two-token': 'manager-two-line', 'office-lead-token': 'office-lead-line' }[new URLSearchParams(options.body).get('id_token')] || 'mock-line', aud: '1234', iss: 'https://access.line.me', exp: Date.now() / 1000 + 60,
   }));
   const write = (action, key, overrides = {}, evidence = {}) => worker.fetch(new Request('https://hr.example/api/staging/attendance', {
     method: 'POST', headers: { Authorization: 'Bearer test-token' },
@@ -160,7 +160,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   const api = (path, token, data) => worker.fetch(new Request('https://hr.example/api/staging/' + path, {
     method: data ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token },
     ...(data ? { body: JSON.stringify(data) } : {}),
-  }), { ...env, HR_RETAIL_MANAGER_CODES: 'TEST-MANAGER' });
+  }), { ...env, HR_RETAIL_MANAGER_CODES: 'TEST-MANAGER,TEST-MANAGER-2' });
   const preview = token => worker.fetch(new Request('https://hr.example/api/staging/legacy-roster-preview', {
     headers: { Authorization: 'Bearer ' + token },
   }), env);
@@ -184,7 +184,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(schedule.days.find(day => day.workDate === '2026-12-06').kind, 'sunday');
   assert.equal((await api('my-schedule?month=2026-13', 'test-token')).status, 400);
   assert.equal((await api('my-schedule?month=2026-12', 'owner-token')).status, 403);
-  assert.equal((await (await api('my-schedule?month=2030-01', 'test-token')).json()).source, 'calendar_unavailable');
+  assert.equal((await api('my-schedule?month=2030-01', 'test-token')).status, 400);
   const shift = db.prepare("INSERT INTO published_shifts VALUES (?, 'TEST-001', 'TEST-OFFICE', ?, 'shift', unixepoch(?), unixepoch(?), 60, 'TEST-OWNER')");
   shift.run('overnight', '2026-12-06', '2026-12-06 13:00Z', '2026-12-06 19:00Z');
   assert.throws(() => shift.run('overlapping', '2026-12-07', '2026-12-06 18:30Z', '2026-12-07 02:00Z'), /shift_overlap/);
@@ -283,7 +283,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('attendance-history?date=2026-02-30', 'test-token')).status, 400);
   const managerHistory = await (await api('attendance-history?date=2026-12-10', 'manager-token')).json();
   assert.equal(managerHistory.period.endDate, '2026-12-20');
-  assert.deepEqual(managerHistory.events.map(row => row.branch_name), ['พิคมี ชิดลม']);
+  assert.deepEqual(managerHistory.events.map(row => row.branch_name), ['ไม่ระบุตำแหน่งสาขา']);
   t.mock.timers.setTime(Date.parse('2026-12-10T14:00:00Z'));
   const statusResult = await worker.fetch(new Request('https://hr.example/api/me', { headers: { Authorization: 'Bearer test-token' } }),env);
   const status = await statusResult.json();
@@ -373,7 +373,8 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(officeWorkbook, /เวลาเข้า \(แนน\)/);
   assert.deepEqual([...officeWorkbook.matchAll(/<c r="F(\d+)" s="8"><v>/g)].map(match => match[1]), ['54']);
   assert.doesNotMatch(officeWorkbook, /TEST-MANAGER/);
-  const retailWorkbook = await (await api(decemberRetail, 'manager-token')).text();
+  assert.equal((await api(decemberRetail, 'manager-token')).status, 403);
+  const retailWorkbook = await (await api(decemberRetail, 'owner-token')).text();
   assert.match(retailWorkbook, /<sheet name="พิคมี ชิดลม"/);
   assert.equal((retailWorkbook.match(/<sheet name=/g) ?? []).length, 1);
   assert.match(retailWorkbook, /พิคมี ชิดลม/);
@@ -463,13 +464,13 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(archiveCalendar.month, '2026-10');
   assert.deepEqual(archiveCalendar.days.map(row => [row.work_date, row.branch_id, row.events]), [['2026-09-21', 'HQ', 2]]);
   const legacyDay = 'team-attendance?source=legacy&date=2026-09-20';
-  assert.equal((await api(legacyDay, 'manager-token')).status, 403);
+  assert.deepEqual((await (await api(legacyDay, 'manager-token')).json()).events, []);
   assert.deepEqual((await (await api(legacyDay, 'owner-token')).json()).events.map(row =>
     [row.nickname, row.branch_id, row.recorded_at, row.photoUrl]), [
     ['Tester', 'HQ', '2026-09-21T01:05:00', 'https://drive.google.com/file/d/example/view'],
   ]);
   const legacyPeople = 'team-attendance-people?source=legacy&brand=pikmee&month=2026-10';
-  assert.equal((await api(legacyPeople, 'manager-token')).status, 403);
+  assert.equal((await api(legacyPeople, 'manager-token')).status, 200);
   const peopleResult = await (await api(legacyPeople, 'owner-token')).json();
   assert.equal(peopleResult.branch, 'P CL');
   assert.deepEqual(peopleResult.people.map(person => person.employee_code), ['LEGACY-3', 'LEGACY-2']);
@@ -538,6 +539,40 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(fallbackContent, /<sheet name="[^"]+"/);
   assert.doesNotMatch(fallbackContent, /<c r="F7" s="8"><v>/);
 
+  db.exec(`INSERT INTO employees VALUES('TEST-MANAGER-2','manager-two-line','retail','MANAGER','TEST-OFFICE',1);
+    UPDATE branches SET latitude=13.74, longitude=100.54, radius_m=300 WHERE branch_id='TEST-P CL';
+    UPDATE branches SET latitude=13.93, longitude=100.63, radius_m=300 WHERE branch_id='TEST-P LP';
+    INSERT INTO leave_entitlements VALUES ('TEST-MANAGER', 'VACATION', 2026, 6), ('TEST-RETAIL', 'VACATION', 2026, 6)`);
+  env.HR_RETAIL_MANAGER_CODES = 'TEST-MANAGER,TEST-MANAGER-2';
+  const clockOut = await api('attendance', 'manager-token', {
+    action:'CHECK_OUT', key:crypto.randomUUID(), latitude:13.60, longitude:100.35, accuracy:150 });
+  assert.equal(clockOut.status, 200);
+  assert.equal((await clockOut.json()).closestBranch, 'พิคมี ชิดลม');
+  t.mock.timers.setTime(Date.parse('2026-12-11T01:00:00Z'));
+  const clockIn = await api('attendance', 'manager-token', {action:'CHECK_IN', key:crypto.randomUUID()});
+  assert.equal(clockIn.status, 200);
+  assert.equal((await clockIn.json()).closestBranch, null);
+  const managerLeave = '2026-12-23';
+  const managerTwoLeave = '2026-12-24';
+  const leaveInput = start => ({type:'VACATION', start, end:start});
+  assert.equal((await api('leave', 'manager-token', leaveInput(managerLeave))).status, 201);
+  assert.equal((await api('leave', 'manager-two-token', leaveInput(managerTwoLeave))).status, 201);
+  assert.equal((await api('leave', 'retail-token', leaveInput('2026-12-23'))).status, 201);
+  const ownerLeaves = (await (await api('leave-review', 'owner-token')).json()).requests;
+  const managerRequest = ownerLeaves.find(row => row.employee_code === 'TEST-MANAGER');
+  assert.ok(managerRequest);
+  assert.ok(ownerLeaves.some(row => row.employee_code === 'TEST-MANAGER-2'));
+  for (const token of ['manager-token','manager-two-token']) {
+    const queue = (await (await api('leave-review', token)).json()).requests;
+    assert.ok(queue.some(row => row.employee_code === 'TEST-RETAIL'));
+    assert.ok(queue.every(row => !row.employee_code.startsWith('TEST-MANAGER')));
+    assert.equal((await api('leave-review', token, {id:managerRequest.request_id, decision:'APPROVED', days:1})).status, 409);
+  }
+  assert.equal((await api('leave-review', 'owner-token', {id:managerRequest.request_id, decision:'APPROVED', days:1})).status, 200);
+  const ownLeaves = await (await api('leave', 'manager-token')).json();
+  assert.equal(ownLeaves.requests[0].status, 'APPROVED');
+  assert.ok(ownLeaves.requests.every(row => row.start_date !== managerTwoLeave));
+
   const scheduleQuery = 'monthly-shifts?employeeCode=TEST-001&month=2026-12';
   assert.equal((await api(scheduleQuery, 'manager-token')).status, 404);
   const shiftBefore = await (await api(scheduleQuery, 'owner-token')).json();
@@ -576,6 +611,44 @@ test('staging attendance persists exactly one event per action and recovers retr
   const finance = await (await api('staff-finances?date=2026-12-21', 'owner-token')).json();
   assert.deepEqual(finance.totals.find(group => group.group === 'office').sums,
     [{source:'staging', people:1, amount_satang:24575}]);
+
+  const officeLeadResponse = await api('registration','office-lead-token',{
+    firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
+    documentType:'passport', documentBase64:btoa('%PDF-1.7 synthetic'),
+  });
+  const officeLeadApplication = await officeLeadResponse.json();
+  assert.equal(officeLeadResponse.status, 200, JSON.stringify(officeLeadApplication));
+  const leadApproval = {id:officeLeadApplication.application.application_id, decision:'APPROVED', role:'OFFICE_MANAGER'};
+  assert.equal((await api('application-review','manager-token',leadApproval)).status,403);
+  assert.equal((await api('application-review','owner-token',leadApproval)).status,200);
+  const lead = db.prepare("SELECT employee_code,payroll_group,role FROM employees WHERE line_user_id='office-lead-line'").get();
+  assert.equal(lead.role,'MANAGER');
+  const officeDirectory = await (await api('staff-directory','office-lead-token')).json();
+  assert.ok(officeDirectory.employees.length);
+  assert.ok(officeDirectory.employees.every(person => person.payroll_group === 'office'));
+  assert.ok(officeDirectory.legacyEmployees.every(person => ['HQ','OFFICE'].includes(person.home_branch_id)));
+  assert.equal((await api('team-attendance-people?brand=pikmee','office-lead-token')).status,403);
+  assert.equal((await api('team-attendance-people?brand=office','office-lead-token')).status,200);
+  assert.equal((await api(decemberOffice,'office-lead-token')).status,403);
+  const officeLeaveQueue = (await (await api('leave-review','office-lead-token')).json()).requests;
+  assert.ok(officeLeaveQueue.some(row => row.employee_code === 'TEST-001'));
+  assert.ok(officeLeaveQueue.every(row => !row.employee_code.startsWith('TEST-MANAGER')));
+  db.exec(readFileSync(new URL('./migrations/0015_profile_changes.sql',import.meta.url),'utf8'));
+  const self = async () => (await (await api('my-profile','office-lead-token')).json());
+  assert.equal((await self()).profile.first_name,'Office');
+  const personal = {first_name:'Office',last_name:'Manager',nickname:'Lead',birth_date:'',
+    identity_type:'passport',identity_number:'SYNTHETIC',bank_name:'',bank_account_no:'',
+    current_address:'',registered_address:'Example',same_address:true};
+  assert.equal((await api('my-profile','office-lead-token',{profile:personal})).status,201);
+  assert.equal((await self()).profile.last_name,'Lead');
+  assert.equal((await api('profile-review','manager-token')).status,403);
+  const payrollProfileReview = (await (await api('profile-review','owner-token')).json()).pending;
+  assert.equal(payrollProfileReview[0].profile.current_address,'Example');
+  assert.equal((await api('profile-review','owner-token',{id:payrollProfileReview[0].request_id,decision:'APPROVED'})).status,200);
+  assert.equal((await self()).profile.last_name,'Manager');
+  const limitedSchedule = await (await api('my-schedule','office-lead-token')).json();
+  assert.deepEqual(limitedSchedule.allowed,['2026-12','2026-11']);
+  assert.equal((await api('my-schedule?month=2026-10','office-lead-token')).status,400);
 
   db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
   const employeeChange = 'staff-change';
