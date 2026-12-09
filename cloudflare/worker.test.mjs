@@ -403,13 +403,15 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.deepEqual(await (await api('staff-attendance-photo?code=TEST-MISSING', 'owner-token')).json(), { latestPhoto: null });
   db.exec(`
     CREATE TABLE legacy_archive_Payroll_Period (payroll_period, start_date, end_date);
-    CREATE TABLE legacy_archive_Branches (branch_id, branch_name);
+    CREATE TABLE legacy_archive_Branches (_source_row, branch_id, branch_name);
+    CREATE TABLE legacy_archive_Employee_Master (employee_code, first_name, last_name, nickname);
     CREATE TABLE legacy_archive_Attendance_Log (_source_row, employee_code, date, datetime, check_type, branch_id, photo_url);
     INSERT INTO legacy_archive_Payroll_Period VALUES
       ('2026-09','2026-08-21T00:00:00','2026-09-20T00:00:00'),
       ('2026-10','2026-09-21T00:00:00','2026-10-20T00:00:00'),
       ('2026-11','2026-10-21T00:00:00','2026-11-20T00:00:00');
-    INSERT INTO legacy_archive_Branches VALUES ('HQ', 'สำนักงานใหญ่');
+    INSERT INTO legacy_archive_Branches VALUES (1, 'HQ', 'สำนักงานใหญ่');
+    INSERT INTO legacy_archive_Employee_Master VALUES ('LEGACY-1', 'Example', 'Staff', 'Tester');
     INSERT INTO legacy_archive_Attendance_Log VALUES
       (1,'LEGACY-1','2026-09-20T00:00:00','2026-09-21T01:05:00','CHECK_OUT','HQ','https://drive.google.com/file/d/example/view'),
       (2,'LEGACY-1','2026-09-21T00:00:00','2026-09-21T08:05:00','CHECK_IN','HQ','https://example.com/photo'),
@@ -427,6 +429,17 @@ test('staging attendance persists exactly one event per action and recovers retr
   const earlierArchive = await (await api(archivedHistory + '&month=2026-09', 'owner-token')).json();
   assert.deepEqual(earlierArchive.events.map(row => [row.workDate, row.recordedAt, row.url]), [
     ['2026-09-20', '2026-09-21T01:05:00', 'https://drive.google.com/file/d/example/view'],
+  ]);
+  const legacyCalendar = 'team-attendance-calendar?source=legacy';
+  assert.equal((await api(legacyCalendar, 'manager-token')).status, 403);
+  const archiveCalendar = await (await api(legacyCalendar, 'owner-token')).json();
+  assert.equal(archiveCalendar.month, '2026-10');
+  assert.deepEqual(archiveCalendar.days.map(row => [row.work_date, row.branch_id, row.events]), [['2026-09-21', 'HQ', 2]]);
+  const legacyDay = 'team-attendance?source=legacy&date=2026-09-20';
+  assert.equal((await api(legacyDay, 'manager-token')).status, 403);
+  assert.deepEqual((await (await api(legacyDay, 'owner-token')).json()).events.map(row =>
+    [row.nickname, row.branch_id, row.recorded_at, row.photoUrl]), [
+    ['Tester', 'HQ', '2026-09-21T01:05:00', 'https://drive.google.com/file/d/example/view'],
   ]);
 });
 
