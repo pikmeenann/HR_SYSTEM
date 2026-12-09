@@ -821,9 +821,16 @@ async function teamAttendance(request, env, reviewer, subject) {
   return response({ workDate, events: employee ? events.filter(row => row.employee_code === employee) : events });
 }
 
-async function readTeamAttendance(db, reviewer, start, end, group = '') {
+async function readTeamAttendance(db, reviewer, start, end, group = '', includeOriginal = false) {
+  const tables = await attendanceReportingTables(db);
+  if (includeOriginal && tables.ready) {
+    tables.staging = `(SELECT * FROM effective_attendance_events UNION ALL
+      SELECT a.event_id, a.employee_code, a.branch_id, a.work_date, a.action, a.recorded_at, a.rowid
+      FROM attendance_events a WHERE EXISTS (SELECT 1 FROM attendance_adjustment_events r
+        WHERE r.source='staging' AND r.employee_code=a.employee_code AND r.work_date=a.work_date AND r.action=a.action))`;
+  }
   const { results } = await db.prepare(
-    teamAttendanceRows(await attendanceReportingTables(db)) +
+    teamAttendanceRows(tables) +
     'SELECT t.employee_code, t.action, t.recorded_at, t.branch_id, b.name AS branch_name, ' +
     't.work_date, ' +
     "CASE WHEN t.event_id GLOB 'REQUEST-*' OR t.event_id GLOB 'ADJUSTMENT-*' THEN 1 ELSE 0 END AS approved_correction, " +
@@ -927,16 +934,67 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   return response({ branches, branch, people, employee, period, periods, daily });
 }
 
-const exportDay = new Intl.DateTimeFormat('th-TH-u-ca-gregory-nu-latn', {
-  timeZone: 'Asia/Bangkok', weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric',
+const exportPeriodDate = new Intl.DateTimeFormat('th-TH', {
+  timeZone: 'UTC', day: 'numeric', month: 'short', year: 'numeric',
 });
-const exportClock = new Intl.DateTimeFormat('th-TH-u-nu-latn', {
-  timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-});
+const exportWeekdays = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
 
-function exportDate(value) {
-  const parts = Object.fromEntries(exportDay.formatToParts(new Date(value)).map(({type, value}) => [type, value]));
-  return parts.weekday + ' ' + parts.day + '/' + parts.month + '/' + parts.year;
+function exportTime(value) {
+  if (!value) return null;
+  // Excel date-time serial using the Bangkok wall clock.
+  return (Date.parse(value) + 7 * 3600000) / 86400000 + 25569;
+}
+
+function attendanceExportSheets(roster, events, startDate, endDate, month, group) {
+  const branches = new Map();
+  const personAtBranch = (branchId, name, employee) => {
+    if (!branches.has(branchId)) branches.set(branchId, { name, people: new Map() });
+    const { people } = branches.get(branchId);
+    if (!people.has(employee.employee_code)) people.set(employee.employee_code, { employee, days: new Map() });
+    return people.get(employee.employee_code);
+  };
+  for (const person of roster) personAtBranch(person.branch_id, person.branch_name, person);
+  for (const event of events) {
+    if (!event.recorded_at || !['CHECK_IN', 'CHECK_OUT'].includes(event.action)) continue;
+    const { days } = personAtBranch(event.branch_id, event.branch_name, event);
+    if (!days.has(event.work_date)) days.set(event.work_date, {});
+    const day = days.get(event.work_date);
+    const key = event.action + (event.approved_correction ? '_APPROVED' : '');
+    if (!day[key] || (event.action === 'CHECK_IN' ? event.recorded_at < day[key] : event.recorded_at > day[key])) {
+      day[key] = event.recorded_at;
+    }
+  }
+  if (!branches.size) branches.set(group, { name: group === 'office' ? 'ออฟฟิศ' : 'พิคมีและคาโด้', people: new Map() });
+  const dates = [];
+  for (let time = Date.parse(startDate); time <= Date.parse(endDate); time += 86400000) {
+    const date = new Date(time);
+    dates.push({ key: date.toISOString().slice(0, 10), weekday: date.getUTCDay(), day: date.getUTCDate() });
+  }
+  const period = 'งวดวันที่ ' + exportPeriodDate.format(new Date(startDate)) + ' - ' +
+    exportPeriodDate.format(new Date(endDate)) + ' | งวด ' + month;
+  return [...branches.values()].map(({ name, people }) => {
+    const title = (value, style) => ({ values: [value], styles: Array(6).fill(style), merged: true });
+    const blank = { values: [], styles: Array(6).fill(3) };
+    const rows = [title('สาขา: ' + name, 1), title(period, 2), blank];
+    for (const { employee, days } of people.values()) {
+      const fullName = [employee.first_name, employee.last_name].filter(Boolean).join(' ');
+      rows.push(title('ชื่อเล่น: ' + (employee.nickname || '') + '    ชื่อ-นามสกุล: ' + fullName +
+        '    รหัสพนักงาน: ' + employee.employee_code, 4));
+      rows.push({ values: ['วัน', 'วันที่', 'เวลาเข้า (จริง)', 'เวลาเข้า (แนน)', 'เวลาออก (จริง)', 'เวลาออก (แนน)'],
+        styles: Array(6).fill(5) });
+      for (const { key, weekday, day } of dates) {
+        const time = days.get(key) ?? {};
+        const dayStyle = weekday === 0 || weekday === 6 ? 11 : 7;
+        rows.push({
+          values: [exportWeekdays[weekday], day, exportTime(time.CHECK_IN), exportTime(time.CHECK_IN_APPROVED),
+            exportTime(time.CHECK_OUT), exportTime(time.CHECK_OUT_APPROVED)],
+          styles: [dayStyle, dayStyle, 12, time.CHECK_IN_APPROVED ? 8 : 9, 12, time.CHECK_OUT_APPROVED ? 8 : 9],
+        });
+      }
+      rows.push(blank, blank);
+    }
+    return { name, rows };
+  });
 }
 
 async function teamAttendanceExport(request, env, reviewer, subject) {
@@ -954,15 +1012,36 @@ async function teamAttendanceExport(request, env, reviewer, subject) {
     return response({ error: 'review_access_required' }, 403);
   }
   const db = env.HR_DB;
+  const groupBranch = group === 'office' ? attendanceBrands.office.legacy : "GLOB 'P *' OR e.home_branch_id GLOB 'C *'";
+  const { results: roster } = await (legacy
+    ? db.prepare(`SELECT e.employee_code, e.first_name, e.last_name, e.nickname,
+        b.branch_id, b.branch_name
+      FROM legacy_archive_Employee_Master e JOIN legacy_archive_Branches b ON b.branch_id=e.home_branch_id
+      WHERE (e.home_branch_id ${groupBranch})
+      ORDER BY b._source_row, e._source_row, e.employee_code`)
+    : db.prepare(`SELECT e.employee_code, a.first_name, a.last_name, a.nickname,
+        b.branch_id, b.name AS branch_name
+      FROM employees e JOIN branches b ON b.branch_id=e.home_branch_id
+      LEFT JOIN employee_applications a ON e.employee_code='TEST-APP-' || a.application_id
+      WHERE e.payroll_group=? AND e.active=1 AND e.role='STAFF' AND e.employee_code GLOB 'TEST-*'
+        AND b.branch_id GLOB 'TEST-*' AND (?=1 OR b.branch_id<>'TEST-OFFICE')
+      ORDER BY COALESCE((SELECT min(display_order) FROM registration_options WHERE branch_id=b.branch_id),2147483647),
+        b.branch_id, COALESCE(a.submitted_at,'9999'), e.rowid`).bind(group, Number(reviewer.role === 'OWNER'))
+  ).all();
   let events;
   if (legacy) {
     const tables = await attendanceReportingTables(db);
+    const logs = tables.ready ? `(SELECT _source_row, employee_code, branch_id, date, datetime, check_type,
+      0 AS approved_correction FROM legacy_archive_Attendance_Log
+      UNION ALL SELECT _source_row, employee_code, branch_id, date, datetime, check_type, approved_correction
+      FROM effective_legacy_attendance WHERE approved_correction=1)` :
+      '(SELECT *, 0 AS approved_correction FROM legacy_archive_Attendance_Log)';
     const { results } = await db.prepare(
-      `SELECT a.employee_code, e.first_name, e.last_name, e.nickname,
+      `SELECT a.employee_code, e.first_name, e.last_name, e.nickname, a.branch_id,
         COALESCE(b.branch_name,a.branch_id) AS branch_name, substr(a.date,1,10) AS work_date,
         strftime('%Y-%m-%dT%H:%M:%fZ',a.datetime,'-7 hours') AS recorded_at,
-        a.check_type AS action, ${tables.legacyApproval} AS approved_correction, ${tables.legacyApproval} AS approved_adjustment
-       FROM ${tables.legacy} a
+        a.check_type AS action, a.approved_correction
+       FROM ${logs} a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date>=? AND a.date<date(?, '+1 day')
@@ -972,19 +1051,9 @@ async function teamAttendanceExport(request, env, reviewer, subject) {
     ).bind(startDate, endDate, group).all();
     events = results;
   } else {
-    events = await readTeamAttendance(db, reviewer, startDate, endDate, group);
+    events = await readTeamAttendance(db, reviewer, startDate, endDate, group, true);
   }
-  const headers = ['สาขา', 'รหัสพนักงาน', 'ชื่อ', 'นามสกุล', 'ชื่อเล่น', 'วันทำงาน', 'วันลงเวลา', 'เวลา (ไทย)', 'ประเภท', 'ที่มา'];
-  const rows = [headers, ...events.map(event =>
-    [event.branch_name, event.employee_code, event.first_name, event.last_name, event.nickname,
-      exportDate(event.work_date), event.recorded_at ? exportDate(event.recorded_at) : '',
-      event.recorded_at ? exportClock.format(new Date(event.recorded_at)) : '',
-      { CHECK_IN: 'เข้า', CHECK_OUT: 'ออก', LEAVE: 'ลา' }[event.action],
-      event.action === 'LEAVE' ? 'ใบลาอนุมัติแล้ว' :
-        event.approved_adjustment ? 'อนุมัติแก้เวลาแล้ว' :
-          event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : legacy ? 'ข้อมูลจากระบบเดิม' : 'ลงเวลาผ่านระบบ'])];
-  const name = group === 'office' ? 'ออฟฟิศ' : 'พิคมีและคาโด้';
-  return new Response(attendanceWorkbook([{ name, rows }]), {headers: {
+  return new Response(attendanceWorkbook(attendanceExportSheets(roster, events, startDate, endDate, month, group)), {headers: {
     'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'Content-Disposition': 'attachment; filename="attendance-' + group + '-' + month + '.xlsx"',
     'Cache-Control': 'private, no-store',
@@ -1602,7 +1671,7 @@ function liffPage(env) {
   </section>
   <section class="card" id="attendance-export" hidden>
     <h2>ส่งออกเวลาเข้า–ออก</h2>
-    <p>หนึ่งไฟล์ต่อกลุ่ม รวมทุกสาขาตามลำดับที่กำหนด</p>
+    <p>หนึ่งไฟล์ต่อกลุ่ม แยกแท็บตามสาขาตามลำดับเดิม</p>
       <form id="attendance-export-form">
         <label id="attendance-export-source" hidden>ข้อมูลเวลา <select name="source">
           <option value="staging">รายการทดสอบ</option>

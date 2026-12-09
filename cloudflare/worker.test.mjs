@@ -238,7 +238,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   }
   const leaveWorkbook = await api('team-attendance-export?group=office&month=2027-01', 'owner-token');
   assert.equal(leaveWorkbook.status, 200);
-  assert.match(await leaveWorkbook.text(), /ใบลาอนุมัติแล้ว/);
+  assert.match(await leaveWorkbook.text(), /<c r="C12" s="12"\/><c r="D12" s="9"\/>/);
   assert.equal((await api('leave-cancel', 'test-token', {id: crossYearId})).status, 200);
   assert.equal((await api('leave-cancel', 'test-token', {id: crossYearId})).status, 409);
   assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 2);
@@ -368,17 +368,19 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(officeExport.headers.get('Cache-Control'), 'private, no-store');
   const officeWorkbook = await officeExport.text();
   assert.ok(officeWorkbook.startsWith('PK'));
-  assert.match(officeWorkbook, /วันพฤหัสบดี 10\/12\/2026/);
-  assert.match(officeWorkbook, /พนักงานแจ้งเวลาและอนุมัติแล้ว/);
+  assert.match(officeWorkbook, /26 พ.ย. 2569 - 25 ธ.ค. 2569/);
+  assert.match(officeWorkbook, /<mergeCell ref="A4:F4"\/>/);
+  assert.match(officeWorkbook, /เวลาเข้า \(แนน\)/);
+  assert.deepEqual([...officeWorkbook.matchAll(/<c r="F(\d+)" s="8"><v>/g)].map(match => match[1]), ['54']);
   assert.doesNotMatch(officeWorkbook, /TEST-MANAGER/);
   const retailWorkbook = await (await api(decemberRetail, 'manager-token')).text();
-  assert.match(retailWorkbook, /<sheet name="พิคมีและคาโด้"/);
+  assert.match(retailWorkbook, /<sheet name="พิคมี ชิดลม"/);
   assert.equal((retailWorkbook.match(/<sheet name=/g) ?? []).length, 1);
   assert.match(retailWorkbook, /พิคมี ชิดลม/);
   assert.doesNotMatch(retailWorkbook, /TEST-001/);
   const januaryRetail = await (await api('team-attendance-export?group=retail&month=2027-01', 'owner-token')).text();
   assert.doesNotMatch(januaryRetail, /TEST-MANAGER/);
-  assert.match(januaryRetail, /<sheet name="พิคมีและคาโด้"/);
+  assert.match(januaryRetail, /<sheet name="พิคมี ชิดลม"/);
   const disableStaff = { employeeCode: 'TEST-001', active: false };
   assert.equal((await api('staff-access', 'manager-token', disableStaff)).status, 403);
   assert.equal((await api('staff-access', 'owner-token', {
@@ -520,10 +522,12 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api(decisions, 'owner-token', { id: pendingProxy.adjustment_id, decision: 'APPROVED' })).status, 200);
   const correctedArchive = await (await api('legacy-attendance-history?code=LEGACY-2&month=2026-10', 'owner-token')).json();
   assert.ok(correctedArchive.events.some(row => row.workDate === '2026-09-22' && row.recordedAt === '2026-09-23T01:15:00' && row.approved_correction === 1));
+  db.exec("INSERT INTO legacy_archive_Employee_Master VALUES (4, 'LEGACY-4', 'Example', 'Four', NULL, NULL, NULL, 'C CL', 'Staff', '2025-01-01')");
   const legacyWorkbook = await (await api('team-attendance-export?source=legacy&group=retail&month=2026-10', 'owner-token')).text();
-  assert.match(legacyWorkbook, /<sheet name="พิคมีและคาโด้"/);
-  assert.equal((legacyWorkbook.match(/<sheet name=/g) ?? []).length, 1);
-  assert.match(legacyWorkbook, /อนุมัติแก้เวลาแล้ว/);
+  assert.deepEqual([...legacyWorkbook.matchAll(/<sheet name="([^"]+)"/g)].map(match => match[1]),
+    ['พิคมี ชิดลม', 'คาโด้ ชิดลม']);
+  assert.match(legacyWorkbook, /<mergeCell ref="A38:F38"\/>/);
+  assert.match(legacyWorkbook, /<c r="F7" s="8"><v>[^<]+<\/v>/);
   db.exec('DROP INDEX attendance_adjustments_reporting');
   const unavailable = await (await api(adjust, 'owner-token')).json();
   assert.equal(unavailable.available, false);
@@ -531,8 +535,8 @@ test('staging attendance persists exactly one event per action and recovers retr
   const fallbackWorkbook = await api('team-attendance-export?source=legacy&group=retail&month=2026-10', 'owner-token');
   assert.equal(fallbackWorkbook.status, 200);
   const fallbackContent = await fallbackWorkbook.text();
-  assert.match(fallbackContent, /<sheet name="พิคมีและคาโด้"/);
-  assert.doesNotMatch(fallbackContent, /อนุมัติแก้เวลาแล้ว/);
+  assert.match(fallbackContent, /<sheet name="[^"]+"/);
+  assert.doesNotMatch(fallbackContent, /<c r="F7" s="8"><v>/);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {

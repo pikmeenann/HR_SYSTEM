@@ -2,6 +2,152 @@ const sheetNamespace = 'http://schemas.openxmlformats.org/spreadsheetml/2006/mai
 const officeRelationships = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const packageRelationships = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const contentTypes = 'http://schemas.openxmlformats.org/package/2006/content-types';
+const attendanceStyles = `<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">
+<numFmts count="1">
+<numFmt numFmtId="164" formatCode="HH:mm"/>
+</numFmts>
+<fonts count="6">
+<font>
+<sz val="10.0"/>
+<color rgb="FF000000"/>
+<name val="Arial"/>
+<scheme val="minor"/>
+</font>
+<font>
+<b/>
+<sz val="16.0"/>
+<color theme="1"/>
+<name val="Arial"/>
+<scheme val="minor"/>
+</font>
+<font>
+<b/>
+<color theme="1"/>
+<name val="Arial"/>
+<scheme val="minor"/>
+</font>
+<font>
+<color theme="1"/>
+<name val="Arial"/>
+<scheme val="minor"/>
+</font>
+<font>
+<b/>
+<color theme="1"/>
+<name val="Arial"/>
+</font>
+<font>
+<color theme="1"/>
+<name val="Arial"/>
+</font>
+</fonts>
+<fills count="7">
+<fill>
+<patternFill patternType="none"/>
+</fill>
+<fill>
+<patternFill patternType="lightGray"/>
+</fill>
+<fill>
+<patternFill patternType="solid">
+<fgColor rgb="FFD9EAD3"/>
+<bgColor rgb="FFD9EAD3"/>
+</patternFill>
+</fill>
+<fill>
+<patternFill patternType="solid">
+<fgColor rgb="FFFCE5CD"/>
+<bgColor rgb="FFFCE5CD"/>
+</patternFill>
+</fill>
+<fill>
+<patternFill patternType="solid">
+<fgColor rgb="FFFFF2CC"/>
+<bgColor rgb="FFFFF2CC"/>
+</patternFill>
+</fill>
+<fill>
+<patternFill patternType="solid">
+<fgColor rgb="FFEAF2F8"/>
+<bgColor rgb="FFEAF2F8"/>
+</patternFill>
+</fill>
+<fill>
+<patternFill patternType="solid">
+<fgColor rgb="FFF3F3F3"/>
+<bgColor rgb="FFF3F3F3"/>
+</patternFill>
+</fill>
+</fills>
+<borders count="2">
+<border/>
+<border>
+<left style="thin">
+<color rgb="FF000000"/>
+</left>
+<right style="thin">
+<color rgb="FF000000"/>
+</right>
+<top style="thin">
+<color rgb="FF000000"/>
+</top>
+<bottom style="thin">
+<color rgb="FF000000"/>
+</bottom>
+</border>
+</borders>
+<cellStyleXfs count="1">
+<xf borderId="0" fillId="0" fontId="0" numFmtId="0" applyAlignment="1" applyFont="1"/>
+</cellStyleXfs>
+<cellXfs count="14">
+<xf borderId="0" fillId="0" fontId="0" numFmtId="0" xfId="0" applyAlignment="1" applyFont="1">
+<alignment readingOrder="0" shrinkToFit="0" vertical="bottom" wrapText="0"/>
+</xf>
+<xf borderId="0" fillId="2" fontId="1" numFmtId="0" xfId="0" applyAlignment="1" applyFill="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="0" fillId="0" fontId="2" numFmtId="0" xfId="0" applyAlignment="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="0" fillId="0" fontId="3" numFmtId="0" xfId="0" applyAlignment="1" applyFont="1">
+<alignment shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="0" fillId="3" fontId="4" numFmtId="0" xfId="0" applyAlignment="1" applyFill="1" applyFont="1">
+<alignment readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="4" fontId="4" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFill="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="0" fontId="5" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="0" fontId="5" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="0" fontId="5" numFmtId="164" xfId="0" applyAlignment="1" applyBorder="1" applyFont="1" applyNumberFormat="1">
+<alignment horizontal="center" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="5" fontId="5" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFill="1" applyFont="1">
+<alignment horizontal="center" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="6" fontId="5" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFill="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="6" fontId="5" numFmtId="0" xfId="0" applyAlignment="1" applyBorder="1" applyFill="1" applyFont="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="1" fillId="0" fontId="5" numFmtId="164" xfId="0" applyAlignment="1" applyBorder="1" applyFont="1" applyNumberFormat="1">
+<alignment horizontal="center" readingOrder="0" shrinkToFit="0" vertical="center" wrapText="1"/>
+</xf>
+<xf borderId="0" fillId="0" fontId="3" numFmtId="0" xfId="0" applyAlignment="1" applyFont="1">
+<alignment vertical="center"/>
+</xf>
+</cellXfs>
+<cellStyles count="1">
+<cellStyle xfId="0" name="Normal" builtinId="0"/>
+</cellStyles>
+<dxfs count="0"/>
+</styleSheet>`;
 const encoder = new TextEncoder();
 const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
   for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
@@ -71,20 +217,34 @@ export function attendanceWorkbook(sheets) {
     }
     names.add(title.toLowerCase());
     const number = index + 1;
-    const cells = rows.map((row, i) => '<row r="' + (i + 1) + '">' + row.map((value, j) =>
-      '<c r="' + String.fromCharCode(65 + j) + (i + 1) + '" t="inlineStr"><is><t xml:space="preserve">' +
-      xmlText(value) + '</t></is></c>').join('') + '</row>').join('');
+    const merges = [];
+    const cells = rows.map(({ values, styles, merged }, i) => {
+      const row = i + 1;
+      if (merged) merges.push('<mergeCell ref="A' + row + ':F' + row + '"/>');
+      return '<row r="' + row + '">' + styles.map((style, j) => {
+        const ref = String.fromCharCode(65 + j) + row;
+        const cell = '<c r="' + ref + '" s="' + style + '"';
+        const value = values[j];
+        if (value == null || value === '') return cell + '/>';
+        if (typeof value === 'number') return cell + '><v>' + value + '</v></c>';
+        return cell + ' t="inlineStr"><is><t xml:space="preserve">' +
+          xmlText(value) + '</t></is></c>';
+      }).join('') + '</row>';
+    }).join('');
     return { title, number, path: 'xl/worksheets/sheet' + number + '.xml',
-      xml: '<worksheet xmlns="' + sheetNamespace + '"><sheetViews><sheetView workbookViewId="0">' +
-        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
-        '<cols><col min="1" max="5" width="20" customWidth="1"/><col min="6" max="7" width="25" customWidth="1"/>' +
-        '<col min="8" max="9" width="14" customWidth="1"/><col min="10" max="10" width="36" customWidth="1"/></cols>' +
-        '<sheetData>' + cells + '</sheetData></worksheet>' };
+      xml: '<worksheet xmlns="' + sheetNamespace + '"><sheetPr><tabColor rgb="FF93C47D"/><outlinePr summaryBelow="0" summaryRight="0"/></sheetPr>' +
+        '<sheetViews><sheetView workbookViewId="0">' +
+        '<pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>' +
+        '<sheetFormatPr customHeight="1" defaultColWidth="12.63" defaultRowHeight="15.75"/>' +
+        '<cols><col min="1" max="1" width="13.88" customWidth="1"/><col min="2" max="2" width="9.5" customWidth="1"/>' +
+        '<col min="3" max="6" width="15.75" customWidth="1"/></cols><sheetData>' + cells + '</sheetData>' +
+        '<mergeCells count="' + merges.length + '">' + merges.join('') + '</mergeCells></worksheet>' };
   });
   return archive([
     ['[Content_Types].xml', '<Types xmlns="' + contentTypes + '">' +
       '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
       '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+      '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
       entries.map(sheet => '<Override PartName="/' + sheet.path +
         '" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>').join('') + '</Types>'],
     ['_rels/.rels', '<Relationships xmlns="' + packageRelationships + '"><Relationship Id="rId1" Type="' +
@@ -92,7 +252,9 @@ export function attendanceWorkbook(sheets) {
     ['xl/workbook.xml', '<workbook xmlns="' + sheetNamespace + '" xmlns:r="' + officeRelationships +
       '"><bookViews><workbookView/></bookViews><sheets>' + entries.map(sheet => '<sheet name="' + xmlText(sheet.title) +
         '" sheetId="' + sheet.number + '" r:id="rId' + sheet.number + '"/>').join('') + '</sheets></workbook>'],
+    ['xl/styles.xml', attendanceStyles],
     ['xl/_rels/workbook.xml.rels', '<Relationships xmlns="' + packageRelationships + '">' +
+      '<Relationship Id="rIdStyles" Type="' + officeRelationships + '/styles" Target="styles.xml"/>' +
       entries.map(sheet => '<Relationship Id="rId' + sheet.number + '" Type="' + officeRelationships +
         '/worksheet" Target="' + sheet.path.slice(3) + '"/>').join('') + '</Relationships>'],
     ...entries.map(sheet => [sheet.path, sheet.xml]),
