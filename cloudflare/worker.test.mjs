@@ -406,13 +406,18 @@ test('the welcome follows device and saved language while keeping the employee t
     return elements.get(id);
   };
   const saved = [];
-  const formatted = runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' }); formatThaiTime('2026-12-08T18:05:00Z');", {
+  const formatted = runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' });\n" +
+    "[formatThaiTime('2026-12-08T18:05:00Z'), archiveFieldValue('วันเริ่มงาน', '2026-12-08T00:00:00'), " +
+    "archiveFieldValue('วันเวลา', '2026-12-09T01:05:00.123'), staffSearchText('ｅＭＰ００１')];", {
     document: { getElementById: get, querySelector: get, querySelectorAll: () => [] },
     navigator: { languages: ['lo-LA', 'en'] },
     Math: { floor: Math.floor, random: () => 0.5 },
     localStorage: { getItem: () => null, setItem: (...pair) => saved.push(pair) },
   });
-  assert.equal(formatted, 'วันพุธ 09/12/2026 01:05 น.');
+  assert.deepEqual(Array.from(formatted), [
+    'วันพุธ 09/12/2026 01:05 น.', 'วันอังคาร 08/12/2026',
+    'วันพุธ 09/12/2026 01:05 น.', 'emp001',
+  ]);
   assert.match(get('greeting').textContent, /ທີມຫ້ອງການ/);
   assert.match(get('welcome-note').textContent, /ຮອຍຍິ້ມ/);
   const selector = get('welcome-language');

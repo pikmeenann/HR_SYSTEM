@@ -2035,10 +2035,10 @@ function staffSearchText(value) {
 
 function archiveFieldValue(label, value) {
   if (typeof value !== 'string') return value;
-  if (['วันเกิด', 'วันเริ่มงาน', 'วันหมดอายุ'].includes(label) && /^\d{4}-\d{2}-\d{2}(?:T00:00:00)?$/.test(value)) {
+  if (['วันเกิด', 'วันเริ่มงาน', 'วันหมดอายุ'].includes(label) && /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T00:00:00)?$/.test(value)) {
     return formatThaiDate(value.slice(0, 10));
   }
-  if (label === 'วันเวลา' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)) {
+  if (label === 'วันเวลา' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?$/.test(value)) {
     return formatThaiTime(value + '+07:00');
   }
   return value;
@@ -2059,7 +2059,7 @@ function staffFields(entries) {
 function renderStaffList() {
   const legacy = staffSource.value === 'legacy';
   const dataset = legacy ? legacyStaff : staff;
-  const terms = staffSearchText(staffSearch.value).trim().split(/\s+/).filter(Boolean);
+  const terms = staffSearchText(staffSearch.value).trim().split(/\\s+/).filter(Boolean);
   const visible = dataset.filter(person => {
     const haystack = staffSearchText([person.employee_code, person.first_name, person.last_name, person.nickname].join(' '));
     return (!staffBranch.value || person.home_branch_id === staffBranch.value) &&
