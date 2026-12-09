@@ -83,12 +83,13 @@ async function readMyEmployee(request, env, operation) {
   }
   if (operation === 'attendance-history') return attendanceHistory(request, env.HR_DB, employee);
   if (operation === 'my-schedule') return readMySchedule(request, env.HR_DB, employee);
+  if (operation?.startsWith('attendance-adjustment-')) return attendanceAdjustments(request, env, employee, identity.sub, operation);
   if (operation === 'publish-shift') return publishShift(request, env, employee);
   if (operation?.startsWith('leave-')) return manageLeave(request, env, employee, operation);
   if (operation === 'team-attendance') return teamAttendance(request, env, employee, identity.sub);
   if (operation === 'team-attendance-people') return teamAttendancePeople(request, env, employee, identity.sub);
   if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee, identity.sub);
-  if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
+  if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee, identity.sub);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
@@ -416,7 +417,7 @@ async function attendanceHistory(request, db, employee) {
     return response({ error: 'invalid_work_date' }, 400);
   }
   const { results } = await db.prepare(
-    'SELECT e.action, e.work_date, e.recorded_at, b.name AS branch_name FROM attendance_events e ' +
+    "SELECT e.action, e.work_date, e.recorded_at, b.name AS branch_name, e.event_id GLOB 'ADJUSTMENT-*' AS approved_adjustment FROM effective_attendance_events e " +
     'JOIN branches b ON b.branch_id = e.branch_id WHERE e.employee_code = ? AND e.work_date BETWEEN ? AND ? ' +
     'ORDER BY e.work_date DESC, e.recorded_at DESC'
   ).bind(employee.employee_code, period.startDate, period.endDate).all();
@@ -425,6 +426,119 @@ async function attendanceHistory(request, db, employee) {
      AND start_date <= ? AND end_date >= ? ORDER BY start_date DESC`
   ).bind(employee.employee_code, period.endDate, period.startDate).all();
   return response({ period, events: results, leaves });
+}
+
+const legacyAdjustmentGroup = "CASE WHEN branch_code IN ('HQ','OFFICE') THEN 'office' ELSE 'retail' END";
+
+async function attendanceAdjustments(request, env, viewer, subject, operation) {
+  const db = env.HR_DB;
+  const canReview = canManageTestStaff(env, viewer);
+  const owner = canReview && viewer.role === 'OWNER';
+  const self = viewer.employee_code.startsWith('TEST-') && viewer.role === 'STAFF';
+  if (!canReview && !self) return response({ error: 'review_access_required' }, 403);
+  const canUseLegacy = canReview && (!owner || await canPreviewLegacyRoster(env, viewer, subject));
+  const scope = `(${self ? "r.source='staging' AND r.employee_code=?" :
+    "r.requested_by=? OR ((?=1 OR r.payroll_group='retail') AND (r.source='staging' OR ?=1))"})`;
+  const scopeArgs = self ? [viewer.employee_code] : [viewer.employee_code, Number(owner), Number(canUseLegacy)];
+  if (operation === 'attendance-adjustment-list') {
+    const { results: requests } = await db.prepare(
+      `SELECT r.*, COALESCE(l.nickname, a.nickname) AS nickname, COALESCE(l.first_name, a.first_name) AS first_name,
+        COALESCE(l.last_name, a.last_name) AS last_name, COALESCE(l.branch_name, b.name, r.branch_id) AS branch_name
+       FROM attendance_adjustments r
+       LEFT JOIN legacy_roster_preview l ON r.source='legacy' AND l.employee_code=r.employee_code
+       LEFT JOIN employee_applications a ON r.source='staging' AND 'TEST-APP-' || a.application_id=r.employee_code
+       LEFT JOIN branches b ON r.source='staging' AND b.branch_id=r.branch_id
+       WHERE ${scope} ORDER BY r.decision<>'PENDING', r.requested_at DESC LIMIT 100`
+    ).bind(...scopeArgs).all();
+    const targets = [];
+    if (canReview) {
+      const { results } = await db.prepare(
+        `SELECT 'staging' AS source, e.employee_code, a.nickname, a.first_name, a.last_name, b.name AS branch_name
+         FROM employees e JOIN branches b ON b.branch_id=e.home_branch_id
+         LEFT JOIN employee_applications a ON 'TEST-APP-' || a.application_id=e.employee_code
+         WHERE e.role='STAFF' AND e.active=1 AND e.employee_code GLOB 'TEST-*' AND b.branch_id GLOB 'TEST-*'
+           AND (?=1 OR e.payroll_group='retail') ORDER BY e.rowid`
+      ).bind(Number(owner)).all();
+      targets.push(...results);
+      if (canUseLegacy) {
+        const { results: legacy } = await db.prepare(
+          `SELECT 'legacy' AS source, employee_code, nickname, first_name, last_name, branch_name
+           FROM legacy_roster_preview
+           WHERE (?=1 AND branch_code IN ('HQ','OFFICE')) OR branch_code GLOB 'P *' OR branch_code GLOB 'C *'
+           ORDER BY branch_order, employee_code`
+        ).bind(Number(owner)).all();
+        targets.push(...legacy);
+      }
+    }
+    return response({ requests: requests.map(row => ({ ...row, canReview: canReview && row.employee_code !== viewer.employee_code &&
+      (row.source !== 'legacy' || canUseLegacy) && (owner || (row.payroll_group === 'retail' && row.requested_by !== viewer.employee_code)) })),
+    targets, canReview });
+  }
+  const data = await request.json().catch(() => null);
+  if (operation === 'attendance-adjustment-review') {
+    if (!canReview) return response({ error: 'review_access_required' }, 403);
+    if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
+      return response({ error: 'invalid_review' }, 400);
+    }
+    const row = await db.prepare(
+      `SELECT r.* FROM attendance_adjustments r WHERE r.adjustment_id=? AND r.decision='PENDING'
+       AND r.employee_code<>? AND (?=1 OR (r.payroll_group='retail' AND r.requested_by<>?))
+       AND (r.source='staging' OR ?=1)`
+    ).bind(data.id, viewer.employee_code, Number(owner), viewer.employee_code, Number(canUseLegacy)).first();
+    if (!row) return response({ error: 'adjustment_conflict' }, 409);
+    if (row.source === 'legacy') {
+      const ownLegacy = await db.prepare(
+        'SELECT 1 AS matches FROM legacy_archive_Employee_Master WHERE employee_code=? AND line_uid=?'
+      ).bind(row.employee_code, subject).first();
+      if (ownLegacy) return response({ error: 'adjustment_conflict' }, 409);
+    }
+    const timeSource = row.source === 'legacy'
+      ? "SELECT check_type AS action, strftime('%Y-%m-%dT%H:%M:%fZ',datetime,'-7 hours') AS recorded_at FROM effective_legacy_attendance WHERE employee_code=? AND substr(date,1,10)=?"
+      : 'SELECT action, recorded_at FROM effective_attendance_events WHERE employee_code=? AND work_date=?';
+    const result = await db.prepare(
+      `WITH prior AS (${timeSource})
+       UPDATE attendance_adjustments SET decision=?, reviewed_by=?, reviewed_at=? WHERE adjustment_id=? AND decision='PENDING'
+       AND (?='REJECTED' OR coalesce(check_in_at,(SELECT min(recorded_at) FROM prior WHERE action='CHECK_IN'),'0000')
+           < coalesce(check_out_at,(SELECT max(recorded_at) FROM prior WHERE action='CHECK_OUT'),'9999'))`
+    ).bind(row.employee_code, row.work_date, data.decision, viewer.employee_code, new Date().toISOString(), data.id, data.decision).run();
+    return result.meta.changes ? response({ decision: data.decision }) : response({ error: 'adjustment_conflict', field: 'time_order' }, 409);
+  }
+  const source = self ? 'staging' : data?.source;
+  const code = self ? viewer.employee_code : data?.employeeCode;
+  const workDate = data?.workDate;
+  const reason = typeof data?.reason === 'string' ? data.reason.trim() : '';
+  if (!['staging','legacy'].includes(source) || typeof code !== 'string' || !code || code.length > 100 ||
+      !validLeaveDate(workDate) || !reason || reason.length > 500) return response({ error: 'invalid_adjustment' }, 400);
+  const first = adjustmentTime(data?.checkIn);
+  const last = adjustmentTime(data?.checkOut);
+  const now = new Date();
+  const nextDay = new Date(Date.parse(workDate + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);
+  if ((!first && !last) || (data?.checkIn && !first) || (data?.checkOut && !last) ||
+      (first && (data.checkIn.slice(0,10) !== workDate || first > now.toISOString())) ||
+      (last && (![workDate,nextDay].includes(data.checkOut.slice(0,10)) || last > now.toISOString())) ||
+      (first && last && first >= last)) return response({ error: 'invalid_adjustment_time' }, 400);
+  if (source === 'legacy' && !canUseLegacy) return response({ error: 'review_access_required' }, 403);
+  const target = await db.prepare(source === 'legacy'
+    ? `SELECT branch_code AS branch_id, ${legacyAdjustmentGroup} AS payroll_group FROM legacy_roster_preview
+       WHERE employee_code=? AND ((?=1 AND branch_code IN ('HQ','OFFICE')) OR branch_code GLOB 'P *' OR branch_code GLOB 'C *')`
+    : `SELECT home_branch_id AS branch_id, payroll_group FROM employees
+       WHERE employee_code=? AND role='STAFF' AND active=1 AND employee_code GLOB 'TEST-*'
+       AND home_branch_id GLOB 'TEST-*' AND (?=1 OR payroll_group='retail')`
+  ).bind(code, Number(owner || self)).first();
+  if (!target) return response({ error: 'adjustment_target_unavailable' }, 404);
+  const result = await db.prepare(
+    `INSERT INTO attendance_adjustments
+      (adjustment_id,source,employee_code,branch_id,payroll_group,work_date,check_in_at,check_out_at,reason,requested_by,requested_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`
+  ).bind(crypto.randomUUID(), source, code, target.branch_id, target.payroll_group, workDate, first, last,
+    reason, viewer.employee_code, now.toISOString()).run();
+  return result.meta.changes ? response({ decision: 'PENDING' }, 201) : response({ error: 'adjustment_already_pending' }, 409);
+}
+
+function adjustmentTime(value) {
+  if (typeof value !== 'string' || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value) ||
+    !validLeaveDate(value.slice(0,10))) return null;
+  return new Date(value + ':00+07:00').toISOString();
 }
 
 async function readLegacyRoster(db) {
@@ -500,7 +614,7 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
   const db = env.HR_DB;
   const { results: periods } = await db.prepare(
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-      (SELECT count(*) FROM legacy_archive_Attendance_Log a WHERE a.employee_code = ?
+      (SELECT count(*) FROM effective_legacy_attendance a WHERE a.employee_code = ?
        AND a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS events
      FROM legacy_archive_Payroll_Period p
      WHERE date(substr(p.start_date,1,10)) IS NOT NULL AND date(substr(p.end_date,1,10)) IS NOT NULL
@@ -511,8 +625,8 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
   if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
   const { results: rows } = await db.prepare(
     `SELECT a.datetime AS recordedAt, substr(a.date,1,10) AS workDate, a.check_type AS action,
-      COALESCE(b.branch_name, a.branch_id) AS branch, a.photo_url AS url
-     FROM legacy_archive_Attendance_Log a LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
+      COALESCE(b.branch_name, a.branch_id) AS branch, a.photo_url AS url, a.approved_correction
+     FROM effective_legacy_attendance a LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
      WHERE a.employee_code = ? AND a.date >= ? AND a.date < date(?, '+1 day')
      ORDER BY a.datetime DESC, a._source_row DESC`
   ).bind(code, period.startDate, period.endDate).all();
@@ -589,8 +703,8 @@ const teamAttendanceRows = `WITH RECURSIVE
     FROM dates WHERE date(work_date, '+1 day') <= ?
   ),
   report_rows AS (
-    SELECT employee_code, branch_id, work_date, action, recorded_at, event_id, rowid AS row_order
-    FROM attendance_events WHERE work_date BETWEEN ? AND ?
+    SELECT employee_code, branch_id, work_date, action, recorded_at, event_id, row_order
+    FROM effective_attendance_events WHERE work_date BETWEEN ? AND ?
     UNION ALL
     SELECT r.employee_code, e.home_branch_id, d.work_date, 'LEAVE', NULL, NULL, 0
     FROM dates d JOIN leave_requests r ON d.work_date BETWEEN r.start_date AND r.end_date
@@ -600,7 +714,7 @@ const teamAttendanceRows = `WITH RECURSIVE
 async function legacyTeamCalendar(db, selected) {
   const { results: periods } = await db.prepare(
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-       EXISTS (SELECT 1 FROM legacy_archive_Attendance_Log a
+       EXISTS (SELECT 1 FROM effective_legacy_attendance a
          WHERE a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
      FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
   ).all();
@@ -610,7 +724,7 @@ async function legacyTeamCalendar(db, selected) {
   const { results: days } = await db.prepare(
     `SELECT substr(a.date,1,10) AS work_date, a.branch_id, COALESCE(b.branch_name,a.branch_id) AS branch_name,
       count(*) AS events
-     FROM legacy_archive_Attendance_Log a LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
+     FROM effective_legacy_attendance a LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
      WHERE a.date >= ? AND a.date < date(?, '+1 day')
      GROUP BY substr(a.date,1,10), a.branch_id, b.branch_name, b._source_row
      ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, work_date`
@@ -669,8 +783,9 @@ async function teamAttendance(request, env, reviewer, subject) {
     }
     const { results } = await env.HR_DB.prepare(
       `SELECT a.employee_code, a.check_type AS action, a.datetime AS recorded_at, a.branch_id,
-         COALESCE(b.branch_name,a.branch_id) AS branch_name, e.first_name, e.last_name, e.nickname, a.photo_url AS photoUrl
-       FROM legacy_archive_Attendance_Log a
+         COALESCE(b.branch_name,a.branch_id) AS branch_name, e.first_name, e.last_name, e.nickname, a.photo_url AS photoUrl,
+         a.approved_correction, a.approved_correction AS approved_adjustment
+       FROM effective_legacy_attendance a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date >= ? AND a.date < date(?, '+1 day') AND (? = '' OR a.employee_code = ?)
@@ -688,7 +803,8 @@ async function readTeamAttendance(db, reviewer, start, end, group = '') {
     teamAttendanceRows +
     'SELECT t.employee_code, t.action, t.recorded_at, t.branch_id, b.name AS branch_name, ' +
     't.work_date, ' +
-    "CASE WHEN t.event_id GLOB 'REQUEST-*' THEN 1 ELSE 0 END AS approved_correction, " +
+    "CASE WHEN t.event_id GLOB 'REQUEST-*' OR t.event_id GLOB 'ADJUSTMENT-*' THEN 1 ELSE 0 END AS approved_correction, " +
+    "CASE WHEN t.event_id GLOB 'ADJUSTMENT-*' THEN 1 ELSE 0 END AS approved_adjustment, " +
     'a.first_name, a.last_name, a.nickname FROM report_rows t ' +
     'JOIN employees e ON e.employee_code = t.employee_code JOIN branches b ON b.branch_id = t.branch_id ' +
     "LEFT JOIN employee_applications a ON e.employee_code = 'TEST-APP-' || a.application_id " +
@@ -748,7 +864,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   if (legacy) {
     ({ results: periods } = await db.prepare(
       `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-         EXISTS (SELECT 1 FROM legacy_archive_Attendance_Log a WHERE a.date >= substr(p.start_date,1,10)
+         EXISTS (SELECT 1 FROM effective_legacy_attendance a WHERE a.date >= substr(p.start_date,1,10)
            AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
        FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
     ).all());
@@ -765,7 +881,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
       `SELECT a.employee_code, substr(a.date,1,10) AS work_date,
         min(CASE WHEN a.check_type='CHECK_IN' THEN a.datetime END) AS checkIn,
         max(CASE WHEN a.check_type='CHECK_OUT' THEN a.datetime END) AS checkOut
-       FROM legacy_archive_Attendance_Log a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
+       FROM effective_legacy_attendance a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
          AND (? = '' OR a.employee_code = ?) AND a.date >= ? AND a.date < date(?, '+1 day')
        GROUP BY a.employee_code, substr(a.date,1,10)`
@@ -799,7 +915,7 @@ function exportDate(value) {
   return parts.weekday + ' ' + parts.day + '/' + parts.month + '/' + parts.year;
 }
 
-async function teamAttendanceExport(request, env, reviewer) {
+async function teamAttendanceExport(request, env, reviewer, subject) {
   if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
   const { searchParams } = new URL(request.url);
   const group = searchParams.get('group');
@@ -809,20 +925,41 @@ async function teamAttendanceExport(request, env, reviewer) {
   }
   if (group === 'office' && reviewer.role !== 'OWNER') return response({ error: 'review_access_required' }, 403);
   const { startDate, endDate } = payrollWindow(group, month + '-01');
-  const events = await readTeamAttendance(env.HR_DB, reviewer, startDate, endDate, group);
+  const legacy = searchParams.get('source') === 'legacy';
+  if (legacy && (reviewer.role !== 'OWNER' || !await canPreviewLegacyRoster(env, reviewer, subject))) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const db = env.HR_DB;
+  let events;
+  if (legacy) {
+    const { results } = await db.prepare(
+      `SELECT a.employee_code, e.first_name, e.last_name, e.nickname,
+        COALESCE(b.branch_name,a.branch_id) AS branch_name, substr(a.date,1,10) AS work_date,
+        strftime('%Y-%m-%dT%H:%M:%fZ',a.datetime,'-7 hours') AS recorded_at,
+        a.check_type AS action, a.approved_correction, a.approved_correction AS approved_adjustment
+       FROM effective_legacy_attendance a
+       LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
+       LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
+       WHERE a.date>=? AND a.date<date(?, '+1 day')
+       AND CASE WHEN a.branch_id IN ('HQ','OFFICE') THEN 'office'
+         WHEN a.branch_id GLOB 'P *' OR a.branch_id GLOB 'C *' THEN 'retail' END=?
+       ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.date, a.datetime, a._source_row`
+    ).bind(startDate, endDate, group).all();
+    events = results;
+  } else {
+    events = await readTeamAttendance(db, reviewer, startDate, endDate, group);
+  }
   const headers = ['สาขา', 'รหัสพนักงาน', 'ชื่อ', 'นามสกุล', 'ชื่อเล่น', 'วันทำงาน', 'วันลงเวลา', 'เวลา (ไทย)', 'ประเภท', 'ที่มา'];
-  const branches = new Map();
-  for (const event of events) {
-    if (!branches.has(event.branch_id)) branches.set(event.branch_id, {name: event.branch_name, rows: [headers]});
-    branches.get(event.branch_id).rows.push([event.branch_name, event.employee_code, event.first_name, event.last_name, event.nickname,
+  const rows = [headers, ...events.map(event =>
+    [event.branch_name, event.employee_code, event.first_name, event.last_name, event.nickname,
       exportDate(event.work_date), event.recorded_at ? exportDate(event.recorded_at) : '',
       event.recorded_at ? exportClock.format(new Date(event.recorded_at)) : '',
       { CHECK_IN: 'เข้า', CHECK_OUT: 'ออก', LEAVE: 'ลา' }[event.action],
       event.action === 'LEAVE' ? 'ใบลาอนุมัติแล้ว' :
-        event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : 'ลงเวลาผ่านระบบ']);
-  }
-  const sheets = branches.size ? [...branches.values()] : [{name: 'ไม่มีรายการ', rows: [headers]}];
-  return new Response(attendanceWorkbook(sheets), {headers: {
+        event.approved_adjustment ? 'อนุมัติแก้เวลาแล้ว' :
+          event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : legacy ? 'ข้อมูลจากระบบเดิม' : 'ลงเวลาผ่านระบบ'])];
+  const name = group === 'office' ? 'ออฟฟิศ' : 'พิคมีและคาโด้';
+  return new Response(attendanceWorkbook([{ name, rows }]), {headers: {
     'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'Content-Disposition': 'attachment; filename="attendance-' + group + '-' + month + '.xlsx"',
     'Cache-Control': 'private, no-store',
@@ -1333,7 +1470,20 @@ function liffPage(env) {
     <div id="application-list"></div>
   </section>
   <section class="card" id="checkout-review" hidden>
-    <h2>คำขอแก้เวลาออกงาน</h2>
+    <h2>คำขอแก้เวลาเข้า–ออกงาน</h2>
+    <details id="attendance-adjustment-form-panel">
+      <summary>เพิ่มคำขอเวลาเข้า–ออกย้อนหลัง</summary>
+      <form id="attendance-adjustment-form">
+        <label id="attendance-adjustment-target" hidden>พนักงาน <select name="employee"></select></label>
+        <label>วันทำงาน <input name="workDate" type="date" required><output></output></label>
+        <label>เวลาเข้าที่ขอเพิ่มหรือแก้ <input name="checkIn" type="datetime-local"><output></output></label>
+        <label>เวลาออกที่ขอเพิ่มหรือแก้ <input name="checkOut" type="datetime-local"><output></output></label>
+        <p class="hint">กรอกเฉพาะเวลาที่ต้องการแก้ หากออกหลังเที่ยงคืน เลือกวันที่ออกจริง</p>
+        <label>เหตุผล <textarea name="reason" maxlength="500" required></textarea></label>
+        <button type="submit">ส่งคำขอ</button>
+        <p id="attendance-adjustment-status" role="status"></p>
+      </form>
+    </details>
     <p id="checkout-review-status" role="status"></p>
     <div id="review-list"></div>
     <details id="checkout-demo">
@@ -1426,10 +1576,14 @@ function liffPage(env) {
   </section>
   <section class="card" id="attendance-export" hidden>
     <h2>ส่งออกเวลาเข้า–ออก</h2>
-    <p>ดาวน์โหลด Excel จากรายการลงเวลาทดสอบ</p>
+    <p>หนึ่งไฟล์ต่อกลุ่ม รวมทุกสาขาตามลำดับที่กำหนด</p>
       <form id="attendance-export-form">
+        <label id="attendance-export-source" hidden>ข้อมูลเวลา <select name="source">
+          <option value="staging">รายการทดสอบ</option>
+          <option value="legacy">ประวัติจากระบบเดิม</option>
+        </select></label>
         <label>กลุ่มพนักงาน <select name="group">
-          <option value="retail">หน้าร้าน (21–20)</option>
+          <option value="retail">พิคมี / คาโด้ (21–20)</option>
           <option value="office" hidden disabled>ออฟฟิศ (26–25)</option>
         </select></label>
         <label>เดือนที่ปิดรอบ <input name="month" type="month" required></label>
@@ -1695,6 +1849,7 @@ for (const input of document.querySelectorAll('input[type="date"], input[type="d
 const requestHeaders = () => ({Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json'});
 const employeePages = [
   ['ลงเวลา', 'test-attendance'],
+  ['ขอแก้เวลาเข้า–ออกงาน', 'checkout-review', 'ส่งคำขอย้อนหลังและติดตามผลอนุมัติ'],
   ['ประวัติลงเวลาตามรอบ', 'attendance-history'],
   ['ตารางงานของฉัน', 'my-schedule', 'ดูกะประจำและวันหยุด'],
   ['การลาและสิทธิ์คงเหลือ', 'my-leave', 'ยื่นคำขอและดูผลอนุมัติ'],
@@ -1704,8 +1859,8 @@ const employeePages = [
 const managerPages = [
   ['ภาพรวม', [
     ['ข้อมูลการเข้างาน', 'team-attendance', 'ปฏิทินและเวลาเข้า–ออกตามสาขา'],
-    ['คำขอแก้เวลาออกงาน', 'checkout-review', 'ตรวจเวลาออกงานที่พนักงานแจ้ง'],
-    ['ส่งออกเวลาเข้า–ออก', 'attendance-export', 'ดาวน์โหลดไฟล์ Excel แยกแท็บตามสาขา'],
+    ['คำขอแก้เวลาเข้า–ออกงาน', 'checkout-review', 'เพิ่มคำขอย้อนหลังและตรวจผลอนุมัติ'],
+    ['ส่งออกเวลาเข้า–ออก', 'attendance-export', 'Excel รวมทุกสาขาในกลุ่มที่เลือก'],
   ]],
   ['พนักงาน', [
     ['รายชื่อพนักงาน', 'staff-directory', 'ค้นตามสาขาและดูสถานะสิทธิ์'],
@@ -2191,7 +2346,8 @@ async function loadCalendarDay(day, employeeCode, detail, signal) {
       const time = event.recorded_at ? (legacy ? archiveFieldValue('วันเวลา', event.recorded_at) :
         formatThaiTime(event.recorded_at)) : '';
       row.textContent = [label, time, event.branch_name,
-        event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : ''].filter(Boolean).join(' · ');
+        event.approved_adjustment ? 'อนุมัติแก้เวลาแล้ว' :
+          event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : ''].filter(Boolean).join(' · ');
       rows.append(row);
     }
     message.replaceWith(rows);
@@ -2223,7 +2379,7 @@ async function loadAttendanceHistory() {
     list.replaceChildren(...leaveItems, ...events.map(event => {
       const item = document.createElement('li');
       item.textContent = 'วันทำงาน ' + formatThaiDate(event.work_date) + ' · ' + (event.action === 'CHECK_IN' ? 'เข้า ' : 'ออก ') +
-        formatThaiTime(event.recorded_at) + ' · ' + event.branch_name;
+        formatThaiTime(event.recorded_at) + ' · ' + event.branch_name + (event.approved_adjustment ? ' · อนุมัติแก้เวลาแล้ว' : '');
       return item;
     }));
   } catch {
@@ -2289,6 +2445,8 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   officeCalendar.disabled = officeCalendar.hidden = employee.role !== 'OWNER';
   if (officeCalendar.disabled && calendarForm.elements.group.value === 'office') calendarForm.elements.group.value = 'pikmee';
   const canReviewLegacy = employee.role === 'OWNER' && canPreviewRoster;
+  document.getElementById('attendance-export-source').hidden = !canReviewLegacy;
+  exportForm.elements.source.value = canReviewLegacy ? 'legacy' : 'staging';
   document.getElementById('attendance-source').hidden = !canReviewLegacy;
   calendarForm.elements.source.value = canReviewLegacy ? 'legacy' : 'staging';
   setAttendanceFiltersVisible();
@@ -2515,7 +2673,8 @@ function legacyAttendancePanel(employeeCode) {
           workDate.textContent = 'วันทำงาน ' + formatThaiDate(event.workDate);
           recorded.append(document.createElement('br'), workDate);
         }
-        row.insertCell().textContent = archiveActionLabel(event.action) || '—';
+        row.insertCell().textContent = (archiveActionLabel(event.action) || '—') +
+          (event.approved_correction ? ' · อนุมัติแก้เวลาแล้ว' : '');
         row.insertCell().textContent = event.branch || '—';
         const photo = row.insertCell();
         if (!event.url) {
@@ -2731,20 +2890,28 @@ function checkoutRequestCard(row, decide) {
   const title = document.createElement('h3');
   title.textContent = name + (name === row.employee_code ? '' : ' · ' + row.employee_code);
   const states = { PENDING: 'รอตรวจ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว' };
-  card.append(title, staffFields([
-    ['สถานะ', states[row.decision]], ['สาขา', row.branch_name],
-    ['เวลาเข้าที่ระบบบันทึก', row.check_in_at ? formatThaiTime(row.check_in_at) : ''],
-    ['เวลาออกที่พนักงานแจ้ง', formatThaiTime(row.requested_checkout_at)], ['เหตุผล', row.reason],
-  ]));
+  const correction = Boolean(row.adjustment_id);
+  const fields = [['สถานะ', states[row.decision]], ['สาขา', row.branch_name]];
+  if (correction) {
+    fields.push(['วันทำงาน', formatThaiDate(row.work_date)], ['ข้อมูลเวลา', row.source === 'legacy' ? 'ระบบเดิม' : 'ระบบทดสอบ']);
+    if (row.check_in_at) fields.push(['เวลาเข้าที่ขอแก้', formatThaiTime(row.check_in_at)]);
+    if (row.check_out_at) fields.push(['เวลาออกที่ขอแก้', formatThaiTime(row.check_out_at)]);
+  } else {
+    fields.push(['เวลาเข้าที่ระบบบันทึก', row.check_in_at ? formatThaiTime(row.check_in_at) : ''],
+      ['เวลาออกที่พนักงานแจ้ง', formatThaiTime(row.requested_checkout_at)]);
+  }
+  fields.push(['เหตุผล', row.reason]);
+  card.append(title, staffFields(fields));
   if (row.decision === 'APPROVED') {
     const note = document.createElement('p');
-    note.textContent = 'ในรายงานจะแสดงว่า “พนักงานแจ้งเวลาและอนุมัติแล้ว”';
+    note.textContent = correction ? 'ในรายงานจะแสดงว่า “อนุมัติแก้เวลาแล้ว”' :
+      'ในรายงานจะแสดงว่า “พนักงานแจ้งเวลาและอนุมัติแล้ว”';
     card.append(note);
   }
-  if (row.decision === 'PENDING') {
+  if (row.decision === 'PENDING' && row.canReview !== false) {
     const actions = document.createElement('div');
     actions.className = 'actions';
-    for (const [decision, label] of [['APPROVED', 'อนุมัติเวลาออก'], ['REJECTED', 'ปฏิเสธคำขอ']]) {
+    for (const [decision, label] of [['APPROVED', correction ? 'อนุมัติแก้เวลา' : 'อนุมัติเวลาออก'], ['REJECTED', 'ปฏิเสธคำขอ']]) {
       const control = document.createElement('button');
       control.type = 'button';
       control.textContent = label;
@@ -2759,8 +2926,9 @@ function checkoutRequestCard(row, decide) {
 
 const checkoutDemo = {
   employee_code: 'DEMO-01', nickname: 'พนักงานตัวอย่าง', branch_name: 'สาขาตัวอย่าง',
-  check_in_at: '2026-12-08T03:00:00Z', requested_checkout_at: '2026-12-08T12:30:00Z',
-  reason: 'ลืมกดเช็กเอาต์ตอนปิดร้าน', decision: 'PENDING',
+  adjustment_id: 'demo', source: 'legacy', work_date: '2026-12-08',
+  check_in_at: '2026-12-08T03:00:00Z', check_out_at: '2026-12-08T12:30:00Z',
+  reason: 'เริ่มงานก่อนมีบัญชีลงเวลา', decision: 'PENDING',
 };
 function renderCheckoutDemo(decision = 'PENDING') {
   const target = document.getElementById('checkout-demo-card');
@@ -2775,18 +2943,34 @@ function renderCheckoutDemo(decision = 'PENDING') {
 }
 
 async function loadCheckoutReview() {
-  const result = await fetch('/api/staging/checkout-review', { headers: requestHeaders() });
+  const result = await fetch('/api/staging/attendance-adjustments', { headers: requestHeaders() });
   if (!result.ok) throw new Error();
-  const { requests } = await result.json();
+  const { requests, targets, canReview } = await result.json();
+  const field = adjustmentForm.elements.employee;
+  const selected = field.value;
+  const targetField = document.getElementById('attendance-adjustment-target');
+  targetField.hidden = !canReview;
+  field.required = canReview;
+  field.replaceChildren(new Option('เลือกพนักงาน', ''), ...targets.map(person => new Option(
+    attendancePersonName(person) + ' · ' + person.employee_code + ' · ' + person.branch_name +
+    (person.source === 'legacy' ? ' (ระบบเดิม)' : ' (ทดสอบ)'),
+    JSON.stringify([person.source, person.employee_code]))));
+  if ([...field.options].some(option => option.value === selected)) field.value = selected;
+  let oldRequests = [];
+  if (canReview) {
+    const old = await fetch('/api/staging/checkout-review', { headers: requestHeaders() });
+    if (old.ok) oldRequests = (await old.json()).requests;
+  }
   const feedback = document.getElementById('checkout-review-status');
   review.hidden = false;
-  reviewList.replaceChildren(...requests.map(row => checkoutRequestCard(row, async (decision, label, actions) => {
+  const combined = [...requests, ...oldRequests];
+  reviewList.replaceChildren(...combined.map(row => checkoutRequestCard(row, async (decision, label, actions) => {
     if (!window.confirm(label + 'นี้?')) return;
     const controls = [...actions.querySelectorAll('button')];
     controls.forEach(control => { control.disabled = true; });
     try {
-      const changed = await fetch('/api/staging/checkout-review', {
-        method: 'POST', headers: requestHeaders(), body: JSON.stringify({ id: row.check_in_id, decision }),
+      const changed = await fetch(row.adjustment_id ? '/api/staging/attendance-adjustments/review' : '/api/staging/checkout-review', {
+        method: 'POST', headers: requestHeaders(), body: JSON.stringify({ id: row.adjustment_id ?? row.check_in_id, decision }),
       });
       if (changed.ok) await loadCheckoutReview();
       feedback.textContent = changed.ok ? 'บันทึกผลตรวจแล้ว' : 'บันทึกผลไม่ได้ อาจมีการลงเวลาแล้ว';
@@ -2796,9 +2980,40 @@ async function loadCheckoutReview() {
       controls.forEach(control => { control.disabled = false; });
     }
   })));
-  if (!requests.length) reviewList.textContent = 'ยังไม่มีคำขอจริง';
-  renderCheckoutDemo();
+  if (!combined.length) reviewList.textContent = 'ยังไม่มีคำขอจริง';
+  document.getElementById('checkout-demo').hidden = !canReview;
+  if (canReview) renderCheckoutDemo();
 }
+const adjustmentForm = document.getElementById('attendance-adjustment-form');
+adjustmentForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const fields = adjustmentForm.elements;
+  const button = adjustmentForm.querySelector('button');
+  const feedback = document.getElementById('attendance-adjustment-status');
+  button.disabled = true;
+  try {
+    const [source, employeeCode] = fields.employee.value ? JSON.parse(fields.employee.value) : [];
+    const result = await fetch('/api/staging/attendance-adjustments', {
+      method: 'POST', headers: requestHeaders(), body: JSON.stringify({
+        source, employeeCode, workDate: fields.workDate.value, checkIn: fields.checkIn.value,
+        checkOut: fields.checkOut.value, reason: fields.reason.value,
+      }),
+    });
+    const payload = await result.json();
+    if (!result.ok) {
+      feedback.textContent = payload.error === 'adjustment_already_pending' ? 'มีคำขอของวันทำงานนี้รอตรวจอยู่แล้ว' :
+        'ส่งไม่ได้ กรุณาตรวจวันทำงาน เวลาเข้า–ออก และเหตุผล';
+      return;
+    }
+    adjustmentForm.reset();
+    feedback.textContent = 'ส่งคำขอแล้ว รออนุมัติ';
+    await loadCheckoutReview();
+  } catch {
+    feedback.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+});
 const reminder = document.getElementById('checkout-reminder');
 let reminderTimer;
 let dismissedCheckIn;
@@ -3160,6 +3375,9 @@ export default {
       ['POST /api/staging/checkout-request', 'checkout-request'],
       ['GET /api/staging/checkout-review', 'review-list'],
       ['POST /api/staging/checkout-review', 'review-checkout'],
+      ['GET /api/staging/attendance-adjustments', 'attendance-adjustment-list'],
+      ['POST /api/staging/attendance-adjustments', 'attendance-adjustment-submit'],
+      ['POST /api/staging/attendance-adjustments/review', 'attendance-adjustment-review'],
     ]).get(request.method + ' ' + path) : undefined;
     if (!operation && (request.method !== 'GET' || !['/healthz', '/api/me'].includes(path))) {
       return new Response(null, { status: 404 });

@@ -88,6 +88,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0009_leave_requests.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0010_leave_across_years.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0011_staff_access_history.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0012_attendance_adjustments.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
   db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
@@ -371,11 +372,13 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(officeWorkbook, /พนักงานแจ้งเวลาและอนุมัติแล้ว/);
   assert.doesNotMatch(officeWorkbook, /TEST-MANAGER/);
   const retailWorkbook = await (await api(decemberRetail, 'manager-token')).text();
-  assert.match(retailWorkbook, /<sheet name="พิคมี ชิดลม"/);
+  assert.match(retailWorkbook, /<sheet name="พิคมีและคาโด้"/);
+  assert.equal((retailWorkbook.match(/<sheet name=/g) ?? []).length, 1);
+  assert.match(retailWorkbook, /พิคมี ชิดลม/);
   assert.doesNotMatch(retailWorkbook, /TEST-001/);
   const januaryRetail = await (await api('team-attendance-export?group=retail&month=2027-01', 'owner-token')).text();
   assert.doesNotMatch(januaryRetail, /TEST-MANAGER/);
-  assert.match(januaryRetail, /<sheet name="ไม่มีรายการ"/);
+  assert.match(januaryRetail, /<sheet name="พิคมีและคาโด้"/);
   const disableStaff = { employeeCode: 'TEST-001', active: false };
   assert.equal((await api('staff-access', 'manager-token', disableStaff)).status, 403);
   assert.equal((await api('staff-access', 'owner-token', {
@@ -476,6 +479,51 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(legacyOffice.branch, '');
   assert.deepEqual(legacyOffice.people.map(person => person.home_branch_id), ['HQ']);
   assert.equal((await api('team-attendance-people?brand=office', 'manager-token')).status, 403);
+
+  const adjust = 'attendance-adjustments';
+  const decisions = adjust + '/review';
+  const staffRequest = {
+    source: 'legacy', employeeCode: 'LEGACY-1', workDate: '2026-12-07',
+    checkIn: '2026-12-07T07:32', checkOut: '2026-12-07T16:35', reason: 'เริ่มงานก่อนจับคู่บัญชีทดสอบ',
+  };
+  assert.equal((await api(adjust, 'test-token', { ...staffRequest, checkOut: '2026-12-16T16:35' })).status, 400);
+  assert.equal((await api(adjust, 'test-token', staffRequest)).status, 201);
+  assert.equal((await api(adjust, 'test-token', staffRequest)).status, 409);
+  const pendingStaff = (await (await api(adjust, 'test-token')).json()).requests[0];
+  assert.equal(pendingStaff.source, 'staging');
+  assert.equal(pendingStaff.employee_code, 'TEST-001');
+  assert.equal(pendingStaff.canReview, false);
+  const staffDay = 'team-attendance?group=office&date=2026-12-07&employee=TEST-001';
+  assert.deepEqual((await (await api(staffDay, 'owner-token')).json()).events, []);
+  const approval = { id: pendingStaff.adjustment_id, decision: 'APPROVED' };
+  assert.equal((await api(decisions, 'test-token', approval)).status, 403);
+  assert.equal((await api(decisions, 'manager-token', approval)).status, 409);
+  assert.equal((await api(decisions, 'owner-token', approval)).status, 200);
+  assert.equal((await api(decisions, 'owner-token', approval)).status, 409);
+  assert.deepEqual((await (await api(staffDay, 'owner-token')).json()).events.map(event =>
+    [event.action, event.recorded_at, event.approved_adjustment]), [
+    ['CHECK_IN', '2026-12-07T00:32:00.000Z', 1],
+    ['CHECK_OUT', '2026-12-07T09:35:00.000Z', 1],
+  ]);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM attendance_events WHERE work_date='2026-12-07'").get().n, 0);
+
+  db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-2','P CL','พิคมี ชิดลม',2,'Example','Two','',1)");
+  const proxyRequest = {
+    source: 'legacy', employeeCode: 'LEGACY-2', workDate: '2026-09-22',
+    checkIn: '2026-09-22T19:00', checkOut: '2026-09-23T01:15', reason: 'ลงเวลากะแรกก่อนมีบัญชี',
+  };
+  assert.equal((await api(adjust, 'manager-token', { ...proxyRequest, employeeCode: 'LEGACY-1' })).status, 404);
+  assert.equal((await api(adjust, 'manager-token', proxyRequest)).status, 201);
+  const pendingProxy = (await (await api(adjust, 'manager-token')).json()).requests[0];
+  assert.equal(pendingProxy.canReview, false);
+  assert.equal((await api(decisions, 'manager-token', { id: pendingProxy.adjustment_id, decision: 'APPROVED' })).status, 409);
+  assert.equal((await api(decisions, 'owner-token', { id: pendingProxy.adjustment_id, decision: 'APPROVED' })).status, 200);
+  const correctedArchive = await (await api('legacy-attendance-history?code=LEGACY-2&month=2026-10', 'owner-token')).json();
+  assert.ok(correctedArchive.events.some(row => row.workDate === '2026-09-22' && row.recordedAt === '2026-09-23T01:15:00' && row.approved_correction === 1));
+  const legacyWorkbook = await (await api('team-attendance-export?source=legacy&group=retail&month=2026-10', 'owner-token')).text();
+  assert.match(legacyWorkbook, /<sheet name="พิคมีและคาโด้"/);
+  assert.equal((legacyWorkbook.match(/<sheet name=/g) ?? []).length, 1);
+  assert.match(legacyWorkbook, /อนุมัติแก้เวลาแล้ว/);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
