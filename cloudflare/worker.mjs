@@ -90,6 +90,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
+  if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
   if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
@@ -466,9 +467,6 @@ async function legacyEmployeeRecord(request, env, viewer, subject) {
     ['ยอดวันลา', `SELECT year AS ปี, sick_entitlement AS สิทธิลาป่วย, sick_used AS ใช้ลาป่วย,
       personal_entitlement AS สิทธิลากิจ, personal_used AS ใช้ลากิจ, vacation_entitlement AS สิทธิลาพักร้อน,
       vacation_used AS ใช้ลาพักร้อน FROM legacy_archive_Employee_Leave_Balance WHERE employee_code = ? ORDER BY year DESC`],
-    ['เวลาเข้างานล่าสุด 50 รายการ', `SELECT datetime AS วันเวลา, check_type AS รายการ, branch_id AS รหัสสาขา,
-      status AS สถานะ FROM legacy_archive_Attendance_Log WHERE employee_code = ?
-      ORDER BY datetime DESC, _source_row DESC LIMIT 50`],
   ];
   const sectionsPromise = Promise.all(queries.map(async ([title, query]) => ({
     title, rows: (await db.prepare(query).bind(code).all()).results,
@@ -481,8 +479,43 @@ async function legacyEmployeeRecord(request, env, viewer, subject) {
      ORDER BY a.datetime DESC, a._source_row DESC LIMIT 1`
   ).bind(code).first();
   const [sections, photo] = await Promise.all([sectionsPromise, latestPhoto]);
-  const validPhoto = photo && /^https:\/\/drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/view(?:\?[^\s#]*)?$/.test(photo.url);
-  return response({ sections, latestPhoto: validPhoto ? photo : null });
+  return response({ sections, latestPhoto: photo && isLegacyPhotoUrl(photo.url) ? photo : null });
+}
+
+function isLegacyPhotoUrl(url) {
+  return typeof url === 'string' && /^https:\/\/drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/view(?:\?[^\s#]*)?$/.test(url);
+}
+
+async function legacyAttendanceHistory(request, env, viewer, subject) {
+  if (viewer.role !== 'OWNER' || !await canPreviewLegacyRoster(env, viewer, subject)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const { searchParams } = new URL(request.url);
+  const code = searchParams.get('code');
+  const selected = searchParams.get('month');
+  if (!code || code.length > 100 || (selected !== null && !/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(selected))) {
+    return response({ error: 'invalid_legacy_history' }, 400);
+  }
+  const db = env.HR_DB;
+  const { results: periods } = await db.prepare(
+    `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
+      (SELECT count(*) FROM legacy_archive_Attendance_Log a WHERE a.employee_code = ?
+       AND a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS events
+     FROM legacy_archive_Payroll_Period p
+     WHERE date(substr(p.start_date,1,10)) IS NOT NULL AND date(substr(p.end_date,1,10)) IS NOT NULL
+     ORDER BY p.end_date DESC`
+  ).bind(code).all();
+  const period = selected === null ? periods.find(item => item.events > 0) ?? periods[0] :
+    periods.find(item => item.month === selected);
+  if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
+  const { results: rows } = await db.prepare(
+    `SELECT a.datetime AS recordedAt, substr(a.date,1,10) AS workDate, a.check_type AS action,
+      COALESCE(b.branch_name, a.branch_id) AS branch, a.photo_url AS url
+     FROM legacy_archive_Attendance_Log a LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
+     WHERE a.employee_code = ? AND a.date >= ? AND a.date < date(?, '+1 day')
+     ORDER BY a.datetime DESC, a._source_row DESC`
+  ).bind(code, period.startDate, period.endDate).all();
+  return response({ periods, period, events: rows.map(row => ({ ...row, url: isLegacyPhotoUrl(row.url) ? row.url : null })) });
 }
 
 async function staffAttendancePhoto(request, env, viewer) {
@@ -950,6 +983,12 @@ function liffPage(env) {
   .attendance-photo-card { margin: .75rem 0; padding: .85rem; border: 1px solid #e8dfcb; border-radius: 12px; background: #fcf8ed; }
   .attendance-photo-card h3, .attendance-photo-card p { margin: 0 0 .45rem; }
   .attendance-photo-card img { display: block; width: min(100%, 320px); height: auto; margin-top: .6rem; border-radius: 10px; }
+  .legacy-attendance { padding: .65rem .8rem .8rem; }
+  .legacy-attendance table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+  .legacy-attendance th, .legacy-attendance td { padding: .5rem .3rem; text-align: start; border-bottom: 1px solid #e5e6de; vertical-align: top; }
+  .legacy-attendance td:first-child { min-width: 8rem; }
+  .legacy-attendance a { overflow-wrap: normal; white-space: nowrap; }
+  .legacy-attendance label { max-width: 24rem; }
   #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
   #capture::backdrop { background: #15281bc0; }
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
@@ -2100,8 +2139,7 @@ function attendancePhotoCard(photo) {
     meta.textContent = 'ยังไม่มีรูปลงเวลาสำหรับพนักงานคนนี้';
     return card;
   }
-  const action = String(photo.action ?? '').toUpperCase().replaceAll('_', '');
-  const label = { CHECKIN: 'เช็กอิน', CHECKOUT: 'เช็กเอาต์', IN: 'เช็กอิน', OUT: 'เช็กเอาต์' }[action];
+  const label = archiveActionLabel(photo.action);
   const time = photo.jpeg ? formatThaiTime(photo.recordedAt) : archiveFieldValue('วันเวลา', photo.recordedAt);
   meta.textContent = [label || photo.action, time, photo.branch].filter(Boolean).join(' · ');
   if (photo.url) {
@@ -2124,6 +2162,99 @@ function attendancePhotoCard(photo) {
     card.append(img);
   }
   return card;
+}
+
+function archiveActionLabel(value) {
+  const action = String(value ?? '').toUpperCase().replaceAll('_', '');
+  return { CHECKIN: 'เช็กอิน', CHECKOUT: 'เช็กเอาต์', IN: 'เช็กอิน', OUT: 'เช็กเอาต์' }[action] || value;
+}
+
+function legacyAttendancePanel(employeeCode) {
+  const panel = document.createElement('details');
+  const heading = document.createElement('summary');
+  heading.textContent = 'ประวัติเข้างานตามรอบเดิม';
+  const content = document.createElement('div');
+  content.className = 'legacy-attendance';
+  const label = document.createElement('label');
+  label.textContent = 'รอบจากระบบเดิม';
+  label.hidden = true;
+  const picker = document.createElement('select');
+  label.append(picker);
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = 'ลองโหลดอีกครั้ง';
+  retry.hidden = true;
+  const results = document.createElement('div');
+  results.className = 'calendar-scroll';
+  content.append(label, status, retry, results);
+  panel.append(heading, content);
+  async function load(month = '') {
+    picker.disabled = true;
+    retry.hidden = true;
+    results.replaceChildren();
+    status.textContent = 'กำลังโหลดประวัติเข้างาน…';
+    try {
+      const params = new URLSearchParams({ code: employeeCode });
+      if (month) params.set('month', month);
+      const result = await fetch('/api/staging/legacy-attendance-history?' + params, { headers: requestHeaders() });
+      if (!result.ok) throw new Error();
+      const { periods, period, events } = await result.json();
+      picker.replaceChildren(...periods.map(item => new Option(
+        item.startDate.slice(8, 10) + '/' + item.startDate.slice(5, 7) + '–' +
+        item.endDate.slice(8, 10) + '/' + item.endDate.slice(5, 7) + '/' + item.endDate.slice(0, 4) +
+        ' · ' + item.events + ' รายการ', item.month)));
+      picker.value = period.month;
+      label.hidden = false;
+      status.textContent = events.length ? events.length + ' รายการ' : 'ไม่มีรายการในรอบนี้';
+      if (!events.length) return;
+      const table = document.createElement('table');
+      table.setAttribute('aria-label', heading.textContent);
+      const headers = table.createTHead().insertRow();
+      for (const title of ['วันและเวลา', 'รายการ', 'สาขา', 'รูป']) {
+        const cell = document.createElement('th');
+        cell.scope = 'col';
+        cell.textContent = title;
+        headers.append(cell);
+      }
+      const body = table.createTBody();
+      for (const event of events) {
+        const row = body.insertRow();
+        const recorded = row.insertCell();
+        recorded.textContent = archiveFieldValue('วันเวลา', event.recordedAt) || event.workDate;
+        if (event.recordedAt && event.workDate && !event.recordedAt.startsWith(event.workDate)) {
+          const workDate = document.createElement('small');
+          workDate.textContent = 'วันทำงาน ' + formatThaiDate(event.workDate);
+          recorded.append(document.createElement('br'), workDate);
+        }
+        row.insertCell().textContent = archiveActionLabel(event.action) || '—';
+        row.insertCell().textContent = event.branch || '—';
+        const photo = row.insertCell();
+        if (!event.url) {
+          photo.textContent = '—';
+        } else {
+          const link = document.createElement('a');
+          link.href = event.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = 'ดูรูป';
+          link.setAttribute('aria-label', 'ดูรูป ' + recorded.textContent);
+          photo.append(link);
+        }
+      }
+      results.append(table);
+    } catch {
+      status.textContent = 'โหลดประวัติเข้างานไม่ได้';
+      retry.hidden = false;
+    } finally {
+      picker.disabled = false;
+    }
+  }
+  panel.addEventListener('toggle', () => { if (panel.open) void load(); }, { once: true });
+  picker.addEventListener('change', () => void load(picker.value));
+  retry.addEventListener('click', () => void load(picker.value));
+  return panel;
 }
 
 function renderStaffList() {
@@ -2178,7 +2309,7 @@ function renderStaffList() {
             { headers: requestHeaders() });
           if (!result.ok) throw new Error();
           const { sections, latestPhoto } = await result.json();
-          archive.replaceChildren(attendancePhotoCard(latestPhoto), ...sections.map(({ title, rows }) => {
+          const profileSections = sections.map(({ title, rows }) => {
             const group = document.createElement('details');
             const label = document.createElement('summary');
             label.textContent = title + (rows.length ? ' (' + rows.length + ')' : '');
@@ -2193,7 +2324,8 @@ function renderStaffList() {
               group.append(empty);
             }
             return group;
-          }));
+          });
+          archive.replaceChildren(attendancePhotoCard(latestPhoto), legacyAttendancePanel(person.employee_code), ...profileSections);
           status.textContent = '';
         } catch {
           status.textContent = 'เปิดแฟ้มข้อมูลเดิมไม่ได้ในขณะนี้';
@@ -2674,6 +2806,7 @@ export default {
       ['GET /api/staging/application-document', 'application-document'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
       ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],
+      ['GET /api/staging/legacy-attendance-history', 'legacy-attendance-history'],
       ['GET /api/staging/staff-attendance-photo', 'staff-attendance-photo'],
       ['POST /api/staging/staff-access', 'staff-access'],
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],

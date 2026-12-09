@@ -401,6 +401,33 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(latestPhoto.action, 'CHECK_IN');
   assert.equal(latestPhoto.jpeg, '/9j/2Q==');
   assert.deepEqual(await (await api('staff-attendance-photo?code=TEST-MISSING', 'owner-token')).json(), { latestPhoto: null });
+  db.exec(`
+    CREATE TABLE legacy_archive_Payroll_Period (payroll_period, start_date, end_date);
+    CREATE TABLE legacy_archive_Branches (branch_id, branch_name);
+    CREATE TABLE legacy_archive_Attendance_Log (_source_row, employee_code, date, datetime, check_type, branch_id, photo_url);
+    INSERT INTO legacy_archive_Payroll_Period VALUES
+      ('2026-09','2026-08-21T00:00:00','2026-09-20T00:00:00'),
+      ('2026-10','2026-09-21T00:00:00','2026-10-20T00:00:00'),
+      ('2026-11','2026-10-21T00:00:00','2026-11-20T00:00:00');
+    INSERT INTO legacy_archive_Branches VALUES ('HQ', 'สำนักงานใหญ่');
+    INSERT INTO legacy_archive_Attendance_Log VALUES
+      (1,'LEGACY-1','2026-09-20T00:00:00','2026-09-21T01:05:00','CHECK_OUT','HQ','https://drive.google.com/file/d/example/view'),
+      (2,'LEGACY-1','2026-09-21T00:00:00','2026-09-21T08:05:00','CHECK_IN','HQ','https://example.com/photo'),
+      (3,'LEGACY-2','2026-09-21T00:00:00','2026-09-21T08:00:00','CHECK_IN','HQ',NULL);
+  `);
+  const archivedHistory = 'legacy-attendance-history?code=LEGACY-1';
+  assert.equal((await api(archivedHistory, 'manager-token')).status, 403);
+  assert.equal((await api(archivedHistory + '&month=2026-13', 'owner-token')).status, 400);
+  const latestArchive = await (await api(archivedHistory, 'owner-token')).json();
+  assert.equal(latestArchive.period.month, '2026-10');
+  assert.deepEqual(latestArchive.periods.map(period => period.events), [0, 1, 1]);
+  assert.deepEqual(latestArchive.events.map(row => [row.workDate, row.branch, row.url]), [
+    ['2026-09-21', 'สำนักงานใหญ่', null],
+  ]);
+  const earlierArchive = await (await api(archivedHistory + '&month=2026-09', 'owner-token')).json();
+  assert.deepEqual(earlierArchive.events.map(row => [row.workDate, row.recordedAt, row.url]), [
+    ['2026-09-20', '2026-09-21T01:05:00', 'https://drive.google.com/file/d/example/view'],
+  ]);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
