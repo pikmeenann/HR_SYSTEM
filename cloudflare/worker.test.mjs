@@ -83,11 +83,28 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0004_checkout_requests.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0005_employee_applications.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0006_application_approval.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0007_legacy_roster_preview.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0008_published_shifts.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0009_leave_requests.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0010_leave_across_years.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0011_staff_access_history.sql', import.meta.url), 'utf8'));
+  db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
   db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
     LINE_LOGIN_CHANNEL_ID: '1234',
-    HR_DB: { prepare(sql) {
+    HR_DB: { async batch(statements) {
+      db.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    }, prepare(sql) {
       const statement = db.prepare(sql);
       const wrap = (...args) => ({ first: async () => statement.get(...args), all: async () => ({ results: statement.all(...args) }), run: async () => ({ meta: statement.run(...args) }) });
       return { ...wrap(), bind: wrap };
@@ -135,9 +152,111 @@ test('staging attendance persists exactly one event per action and recovers retr
     method: data ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token },
     ...(data ? { body: JSON.stringify(data) } : {}),
   }), { ...env, HR_RETAIL_MANAGER_CODES: 'TEST-MANAGER' });
+  const preview = token => worker.fetch(new Request('https://hr.example/api/staging/legacy-roster-preview', {
+    headers: { Authorization: 'Bearer ' + token },
+  }), env);
+  assert.equal((await preview('test-token')).status, 403);
+  db.exec("INSERT INTO legacy_roster_reviewer VALUES (1,'TEST-MANAGER','manager-line')");
+  assert.equal((await preview('owner-token')).status, 403);
+  const schedule = await (await api('my-schedule?month=2026-12', 'test-token')).json();
+  assert.equal(schedule.source, 'office_default');
+  assert.deepEqual(schedule.days.find(day => day.workDate === '2026-12-07'), {
+    kind: 'standard', workDate: '2026-12-07', startTime: '07:30', endTime: '16:30', breakMinutes: 60,
+  });
+  assert.equal(schedule.days.find(day => day.workDate === '2026-12-05').kind, 'holiday');
+  assert.equal(schedule.days.find(day => day.workDate === '2026-12-06').kind, 'sunday');
+  assert.equal((await api('my-schedule?month=2026-13', 'test-token')).status, 400);
+  assert.equal((await api('my-schedule?month=2026-12', 'owner-token')).status, 403);
+  assert.equal((await (await api('my-schedule?month=2030-01', 'test-token')).json()).source, 'calendar_unavailable');
+  const shift = db.prepare("INSERT INTO published_shifts VALUES (?, 'TEST-001', 'TEST-OFFICE', ?, 'shift', unixepoch(?), unixepoch(?), 60, 'TEST-OWNER')");
+  shift.run('overnight', '2026-12-06', '2026-12-06 13:00Z', '2026-12-06 19:00Z');
+  assert.throws(() => shift.run('overlapping', '2026-12-07', '2026-12-06 18:30Z', '2026-12-07 02:00Z'), /shift_overlap/);
+  shift.run('adjacent', '2026-12-07', '2026-12-06 19:00Z', '2026-12-07 02:00Z');
+  const published = await (await api('my-schedule?month=2026-12', 'test-token')).json();
+  assert.equal(published.source, 'published');
+  const sunday = published.days.find(day => day.workDate === '2026-12-06');
+  assert.equal(sunday.kind, 'published');
+  assert.equal(sunday.shifts[0].endsAt, '2026-12-06T19:00:00.000Z');
+  const publish = { employeeCode: 'TEST-001', branchId: 'TEST-OFFICE', workDate: '2026-12-13',
+    kind: 'shift', startTime: '20:00', endTime: '01:00', breakMinutes: 30 };
+  assert.equal((await api('publish-shift', 'test-token', publish)).status, 403);
+  assert.equal((await api('publish-shift', 'manager-token', publish)).status, 404);
+  assert.equal((await api('publish-shift', 'owner-token', publish)).status, 201);
+  assert.equal((await api('publish-shift', 'owner-token', publish)).status, 409);
+  const leave = { type: 'VACATION', start: '2026-12-14', end: '2026-12-15' };
+  assert.equal((await api('leave', 'test-token', leave)).status, 201);
+  assert.equal((await api('leave', 'test-token', leave)).status, 409);
+  assert.deepEqual((await (await api('leave-review', 'manager-token')).json()).requests, []);
+  const leaveId = (await (await api('leave-review', 'owner-token')).json()).requests[0].request_id;
+  const leaveDecision = { id: leaveId, decision: 'APPROVED', days: 2 };
+  assert.equal((await api('leave-review', 'manager-token', leaveDecision)).status, 409);
+  assert.equal((await api('leave-review', 'owner-token', leaveDecision)).status, 409);
+  db.exec("INSERT INTO leave_entitlements VALUES ('TEST-001','VACATION',2026,5)");
+  assert.equal((await api('leave-review', 'owner-token', leaveDecision)).status, 200);
+  assert.equal((await api('leave-review', 'owner-token', leaveDecision)).status, 409);
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 3);
+  assert.equal((await api('leave-cancel', 'test-token', {id: leaveId})).status, 200);
+  assert.equal((await api('leave-cancel', 'test-token', {id: leaveId})).status, 409);
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 5);
+  const acrossYears = { type: 'VACATION', start: '2026-12-31', end: '2027-01-01' };
+  assert.equal((await api('leave', 'test-token', acrossYears)).status, 201);
+  const crossYearId = (await (await api('leave-review', 'owner-token')).json()).requests[0].request_id;
+  const crossYearDecision = { id: crossYearId, decision: 'APPROVED', days: 1 };
+  assert.equal((await api('leave-review', 'owner-token', crossYearDecision)).status, 409);
+  crossYearDecision.endYearDays = 1;
+  assert.equal((await api('leave-review', 'owner-token', crossYearDecision)).status, 409);
+  db.exec("INSERT INTO leave_entitlements VALUES ('TEST-001','VACATION',2027,2)");
+  const approvals = await Promise.all([api('leave-review', 'owner-token', crossYearDecision),
+    api('leave-review', 'owner-token', crossYearDecision)]);
+  assert.deepEqual(approvals.map(result => result.status).sort(), [200, 409]);
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 4);
+  t.mock.timers.setTime(Date.parse('2027-01-01T03:00:00Z'));
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 1);
+  for (const workDate of [acrossYears.start, acrossYears.end]) {
+    const schedule = await (await api('my-schedule?month=' + workDate.slice(0, 7), 'test-token')).json();
+    assert.equal(schedule.days.find(day => day.workDate === workDate).kind, 'leave');
+    const dailyLeave = 'team-attendance?date=' + workDate;
+    assert.deepEqual((await (await api(dailyLeave, 'owner-token')).json()).events.map(row => row.action), ['LEAVE']);
+    assert.deepEqual((await (await api(dailyLeave, 'manager-token')).json()).events, []);
+  }
+  const leaveWorkbook = await api('team-attendance-export?group=office&month=2027-01', 'owner-token');
+  assert.equal(leaveWorkbook.status, 200);
+  assert.match(await leaveWorkbook.text(), /ใบลาอนุมัติแล้ว/);
+  assert.equal((await api('leave-cancel', 'test-token', {id: crossYearId})).status, 200);
+  assert.equal((await api('leave-cancel', 'test-token', {id: crossYearId})).status, 409);
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 2);
+  assert.deepEqual((await (await api('team-attendance?date=2027-01-01', 'owner-token')).json()).events, []);
+  t.mock.timers.setTime(Date.parse('2026-12-09T12:00:00Z'));
+  assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 5);
+  const allowed = await preview('manager-token');
+  assert.equal(allowed.status, 200);
+  assert.equal((await allowed.json()).employees[0].employee_code, 'LEGACY-1');
   t.mock.timers.setTime(Date.parse('2026-12-10T01:00:00Z'));
   const forgotten = await write('CHECK_IN', '00000000-0000-0000-0000-000000000005');
   const event = (await forgotten.json()).event;
+  db.exec("INSERT INTO attendance_events (event_id,employee_code,idempotency_key,action,work_date,recorded_at,branch_id) VALUES ('retail-team-event','TEST-MANAGER','retail-team-key','CHECK_IN','2026-12-10','2026-12-10T01:00:00.000Z','TEST-P CL')");
+  const daily = 'team-attendance?date=2026-12-10';
+  assert.equal((await api(daily, 'test-token')).status, 403);
+  assert.equal((await api('team-attendance?date=2026-02-30', 'owner-token')).status, 400);
+  const ownerDay = await (await api(daily, 'owner-token')).json();
+  assert.deepEqual(ownerDay.events.map(row => row.branch_id), ['TEST-OFFICE', 'TEST-P CL']);
+  assert.deepEqual((await (await api(daily, 'manager-token')).json()).events.map(row => row.branch_id), ['TEST-P CL']);
+  const calendar = 'team-attendance-calendar?month=2026-12';
+  assert.equal((await api(calendar, 'test-token')).status, 403);
+  assert.equal((await api('team-attendance-calendar?month=2026-13', 'owner-token')).status, 400);
+  const month = await (await api(calendar, 'owner-token')).json();
+  assert.deepEqual([...new Set(month.days.map(row => row.branch_id))], ['TEST-OFFICE', 'TEST-P CL']);
+  const managerMonth = await (await api(calendar, 'manager-token')).json();
+  assert.deepEqual(managerMonth.days.map(row => [row.work_date, row.branch_id, row.events]), [['2026-12-10', 'TEST-P CL', 1]]);
+  const history = await (await api('attendance-history?date=2026-12-10&employee_code=TEST-MANAGER', 'test-token')).json();
+  assert.equal(history.period.startDate, '2026-11-26');
+  assert.equal(history.period.endDate, '2026-12-25');
+  assert.ok(history.events.some(row => row.recorded_at === event.recorded_at));
+  assert.ok(history.events.every(row => !Object.hasOwn(row, 'selfie_jpeg_base64')));
+  assert.equal((await api('attendance-history?date=2026-02-30', 'test-token')).status, 400);
+  const managerHistory = await (await api('attendance-history?date=2026-12-10', 'manager-token')).json();
+  assert.equal(managerHistory.period.endDate, '2026-12-20');
+  assert.deepEqual(managerHistory.events.map(row => row.branch_name), ['พิคมี ชิดลม']);
   t.mock.timers.setTime(Date.parse('2026-12-10T14:00:00Z'));
   const statusResult = await worker.fetch(new Request('https://hr.example/api/me', { headers: { Authorization: 'Bearer test-token' } }),env);
   const status = await statusResult.json();
@@ -172,7 +291,22 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('application-review', 'manager-token', decisionInput)).status, 409);
   const ownerQueue = await (await api('application-review', 'owner-token')).json();
   assert.equal(ownerQueue.applications[0].label, 'ออฟฟิศ');
+  const documentPath = 'application-document?id=' + applied.application.application_id;
+  assert.equal((await api(documentPath, 'manager-token')).status, 404);
+  assert.equal((await api(documentPath, 'test-token')).status, 403);
+  const document = await api(documentPath, 'owner-token');
+  assert.equal(document.status, 200);
+  assert.equal(document.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(await document.text(), '%PDF-1.7 test');
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 200);
+  assert.equal((await api(documentPath, 'owner-token')).status, 404);
+  assert.equal((await api('staff-directory', 'test-token')).status, 403);
+  const ownerStaff = (await (await api('staff-directory', 'owner-token')).json()).employees;
+  const managerStaff = (await (await api('staff-directory', 'manager-token')).json()).employees;
+  assert.ok(ownerStaff.some(person => person.nickname === 'Tester' && person.payroll_group === 'office'));
+  assert.ok(managerStaff.length > 0);
+  assert.ok(managerStaff.every(person => person.payroll_group === 'retail'));
+  assert.ok(ownerStaff.every(person => !Object.hasOwn(person, 'line_user_id')));
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 409);
   assert.equal((await applicantCheckIn()).status, 200);
   const submitted = await api('checkout-request', 'test-token', {checkoutTime:'2026-12-10T19:00',reason:'Forgot to clock out'});
@@ -186,6 +320,40 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('checkout-review', 'owner-token', decision)).status, 200);
   assert.equal((await api('checkout-review', 'owner-token', decision)).status, 409);
   assert.equal(db.prepare("SELECT recorded_at FROM attendance_events WHERE event_id LIKE 'REQUEST-%'").get().recorded_at, '2026-12-10T12:00:00.000Z');
+  const corrected = await (await api(daily, 'owner-token')).json();
+  assert.ok(corrected.events.some(row => row.action === 'CHECK_OUT' && row.approved_correction === 1));
+  const decemberOffice = 'team-attendance-export?group=office&month=2026-12';
+  const decemberRetail = 'team-attendance-export?group=retail&month=2026-12';
+  assert.equal((await api(decemberRetail, 'test-token')).status, 403);
+  assert.equal((await api(decemberOffice, 'manager-token')).status, 403);
+  assert.equal((await api('team-attendance-export?group=retail&month=2026-13', 'owner-token')).status, 400);
+  const officeExport = await api(decemberOffice, 'owner-token');
+  assert.equal(officeExport.headers.get('Content-Disposition'), 'attachment; filename="attendance-office-2026-12.xlsx"');
+  assert.equal(officeExport.headers.get('Cache-Control'), 'private, no-store');
+  const officeWorkbook = await officeExport.text();
+  assert.ok(officeWorkbook.startsWith('PK'));
+  assert.match(officeWorkbook, /วันพฤหัสบดี 10\/12\/2026/);
+  assert.match(officeWorkbook, /พนักงานแจ้งเวลาและอนุมัติแล้ว/);
+  assert.doesNotMatch(officeWorkbook, /TEST-MANAGER/);
+  const retailWorkbook = await (await api(decemberRetail, 'manager-token')).text();
+  assert.match(retailWorkbook, /<sheet name="พิคมี ชิดลม"/);
+  assert.doesNotMatch(retailWorkbook, /TEST-001/);
+  const januaryRetail = await (await api('team-attendance-export?group=retail&month=2027-01', 'owner-token')).text();
+  assert.doesNotMatch(januaryRetail, /TEST-MANAGER/);
+  assert.match(januaryRetail, /<sheet name="ไม่มีรายการ"/);
+  const disableStaff = { employeeCode: 'TEST-001', active: false };
+  assert.equal((await api('staff-access', 'manager-token', disableStaff)).status, 403);
+  assert.equal((await api('staff-access', 'owner-token', {
+    employeeCode: 'TEST-APP-' + applied.application.application_id, active: false,
+  })).status, 409);
+  assert.equal((await api('staff-access', 'owner-token', disableStaff)).status, 200);
+  assert.equal((await api('staff-access', 'owner-token', disableStaff)).status, 409);
+  assert.equal((await api('attendance-history', 'test-token')).status, 403);
+  assert.equal((await (await api('registration', 'test-token')).json()).error, 'employee_access_disabled');
+  assert.equal((await api('staff-access', 'owner-token', { ...disableStaff, active: true })).status, 200);
+  assert.equal((await api('attendance-history', 'test-token')).status, 200);
+  assert.deepEqual(db.prepare('SELECT active FROM staff_access_history WHERE employee_code = ? ORDER BY rowid')
+    .all('TEST-001').map(row => row.active), [0, 1]);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
@@ -202,12 +370,13 @@ test('the welcome follows device and saved language while keeping the employee t
     return elements.get(id);
   };
   const saved = [];
-  runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' });", {
-    document: { getElementById: get, querySelector: get },
+  const formatted = runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' }); formatThaiTime('2026-12-08T18:05:00Z');", {
+    document: { getElementById: get, querySelector: get, querySelectorAll: () => [] },
     navigator: { languages: ['lo-LA', 'en'] },
     Math: { floor: Math.floor, random: () => 0.5 },
     localStorage: { getItem: () => null, setItem: (...pair) => saved.push(pair) },
   });
+  assert.equal(formatted, 'วันพุธ 09/12/2026 01:05 น.');
   assert.match(get('greeting').textContent, /ທີມຫ້ອງການ/);
   assert.match(get('welcome-note').textContent, /ຮອຍຍິ້ມ/);
   const selector = get('welcome-language');

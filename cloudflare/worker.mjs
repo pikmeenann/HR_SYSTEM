@@ -1,5 +1,7 @@
-import { bangkokWorkDate } from '../payroll-window.mjs';
+import { bangkokWorkDate, payrollWindow } from '../payroll-window.mjs';
 import { defaultOfficeShift } from '../office-schedule.mjs';
+import { isCompanyHoliday } from '../company-holidays.mjs';
+import { attendanceWorkbook } from './attendance-workbook.mjs';
 
 function response(body, status = 200) {
   return Response.json(body, {
@@ -69,10 +71,30 @@ async function readMyEmployee(request, env, operation) {
   ).bind(identity.sub).first();
   if (operation === 'registration' || operation === 'registration-options') {
     if (employee) return response({ error: 'already_employee' }, 409);
+    const disabled = await env.HR_DB.prepare('SELECT 1 FROM employees WHERE line_user_id = ?')
+      .bind(identity.sub).first();
+    if (disabled) return response({ error: 'employee_access_disabled' }, 403);
     return applicationRequest(request, env.HR_DB, identity.sub, operation);
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
-  if (operation === 'application-list' || operation === 'application-decision') {
+  if (operation === 'legacy-roster-preview') {
+    if (!await canPreviewLegacyRoster(env, employee, identity.sub)) return response({ error: 'review_access_required' }, 403);
+    const { results } = await env.HR_DB.prepare(
+      'SELECT employee_code, branch_code AS home_branch_id, branch_name, first_name, last_name, nickname, active ' +
+      'FROM legacy_roster_preview ORDER BY branch_order, branch_code, active DESC, employee_code'
+    ).all();
+    return response({ employees: results });
+  }
+  if (operation === 'attendance-history') return attendanceHistory(request, env.HR_DB, employee);
+  if (operation === 'my-schedule') return readMySchedule(request, env.HR_DB, employee);
+  if (operation === 'publish-shift') return publishShift(request, env, employee);
+  if (operation?.startsWith('leave-')) return manageLeave(request, env, employee, operation);
+  if (operation === 'team-attendance') return teamAttendance(request, env, employee);
+  if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee);
+  if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
+  if (operation === 'staff-directory') return staffDirectory(env, employee);
+  if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
+  if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
   }
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
@@ -85,7 +107,8 @@ async function readMyEmployee(request, env, operation) {
       'SELECT action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
     ).bind(employee.employee_code).first();
     const openCheckIn = latest?.action === 'CHECK_IN' ? latest.recorded_at : null;
-    const workDate = bangkokWorkDate(new Date());
+    const serverNow = Date.now();
+    const workDate = bangkokWorkDate(new Date(serverNow));
     let officeSchedule = null;
     if (employee.payroll_group === 'office') {
       try {
@@ -96,7 +119,8 @@ async function readMyEmployee(request, env, operation) {
         officeSchedule = { kind: 'calendar_unavailable' };
       }
     }
-    return response({ employee, openCheckIn, latestAttendance: latest ?? null, officeSchedule });
+    return response({ employee, openCheckIn, latestAttendance: latest ?? null, officeSchedule, serverNow,
+      canManageStaff: canManageTestStaff(env, employee), canPreviewRoster: await canPreviewLegacyRoster(env, employee, identity.sub) });
   }
   return response({ employee });
 }
@@ -159,7 +183,7 @@ async function applicationRequest(request, db, subject, operation) {
   await db.prepare(
     "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at) " +
     "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
-    "AND NOT EXISTS (SELECT 1 FROM employees WHERE line_user_id = ? AND active = 1) ON CONFLICT(line_user_id) DO NOTHING"
+    "AND NOT EXISTS (SELECT 1 FROM employees WHERE line_user_id = ?) ON CONFLICT(line_user_id) DO NOTHING"
   ).bind(crypto.randomUUID(), subject, firstName, lastName, nickname, birthDate || null,
     birthDate && data.birthdayGreeting === true ? 1 : 0, gender || null, option, data.documentType, mime,
     bytes.buffer, new Date().toISOString(), option, subject).run();
@@ -168,15 +192,410 @@ async function applicationRequest(request, db, subject, operation) {
   return saved ? response({ application: saved }) : response({ error: 'invalid_branch_option' }, 409);
 }
 
+function canManageTestStaff(env, reviewer) {
+  return reviewer.employee_code.startsWith('TEST-') && (reviewer.role === 'OWNER' ||
+    (reviewer.role === 'MANAGER' && String(env.HR_RETAIL_MANAGER_CODES ?? '').split(',')
+      .some(code => code.trim() === reviewer.employee_code)));
+}
+
+async function canPreviewLegacyRoster(env, employee, subject) {
+  if (env.HR_ENVIRONMENT !== 'staging' || !employee.employee_code.startsWith('TEST-')) return false;
+  const reviewer = await env.HR_DB.prepare(
+    'SELECT 1 AS allowed FROM legacy_roster_reviewer WHERE employee_code = ? AND line_user_id = ?'
+  ).bind(employee.employee_code, subject).first();
+  return reviewer?.allowed === 1;
+}
+
+async function readMySchedule(request, db, employee) {
+  if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-')) {
+    return response({ error: 'test_employee_required' }, 403);
+  }
+  const month = new URL(request.url).searchParams.get('month') ?? bangkokWorkDate(new Date()).slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return response({ error: 'invalid_work_month' }, 400);
+  const { results } = await db.prepare(
+    'SELECT s.work_date, s.kind, s.starts_at, s.ends_at, s.break_minutes, b.name AS branch_name ' +
+    'FROM published_shifts s JOIN branches b ON b.branch_id = s.branch_id ' +
+    'WHERE s.employee_code = ? AND s.work_date BETWEEN ? AND ? ORDER BY s.starts_at'
+  ).bind(employee.employee_code, month + '-01', month + '-31').all();
+  const published = new Map();
+  for (const row of results) {
+    if (!published.has(row.work_date)) published.set(row.work_date, []);
+    published.get(row.work_date).push(row);
+  }
+  const office = employee.payroll_group === 'office';
+  const { results: leaves } = await db.prepare(
+    "SELECT start_date, end_date FROM leave_requests WHERE employee_code = ? AND status = 'APPROVED' " +
+    'AND start_date <= ? AND end_date >= ?'
+  ).bind(employee.employee_code, month + '-31', month + '-01').all();
+  if (!office && !published.size && !leaves.length) return response({ month, days: [], source: 'unpublished' });
+  const days = [];
+  const day = new Date(month + '-01T00:00:00Z');
+  let calendarUnavailable = false;
+  while (day.toISOString().slice(0, 7) === month) {
+    const workDate = day.toISOString().slice(0, 10);
+    const assignments = published.get(workDate);
+    if (leaves.some(leave => leave.start_date <= workDate && leave.end_date >= workDate)) {
+      days.push({ workDate, kind: 'leave' });
+    } else if (assignments) {
+      days.push({ workDate, kind: assignments[0].kind === 'off' ? 'off' : 'published',
+        shifts: assignments.map(row => ({
+          startsAt: new Date(row.starts_at * 1000).toISOString(), endsAt: new Date(row.ends_at * 1000).toISOString(),
+          breakMinutes: row.break_minutes, branch: row.branch_name,
+        })) });
+    } else if (office) {
+      try {
+        const holiday = isCompanyHoliday('office', workDate);
+        const shift = holiday ? null : defaultOfficeShift(workDate);
+        days.push(shift ? { kind: 'standard', ...shift } : { workDate, kind: holiday ? 'holiday' : 'sunday' });
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        calendarUnavailable = true;
+        days.push({ workDate, kind: 'unpublished' });
+      }
+    } else {
+      days.push({ workDate, kind: 'unpublished' });
+    }
+    day.setUTCDate(day.getUTCDate() + 1);
+  }
+  if (published.size) return response({ month, days, source: 'published' });
+  if (leaves.length) return response({ month, days, source: 'approved_leave' });
+  if (calendarUnavailable) return response({ month, days: [], source: 'calendar_unavailable' });
+  return response({ month, days, source: 'office_default' });
+}
+
+async function publishShift(request, env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const input = await request.json().catch(() => null);
+  const { employeeCode, branchId, workDate, kind, startTime, endTime, breakMinutes } = input ?? {};
+  const date = new Date(workDate + 'T00:00:00Z');
+  const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  if (typeof employeeCode !== 'string' || typeof branchId !== 'string' ||
+      !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== workDate ||
+      !['shift', 'off'].includes(kind) ||
+      (kind === 'shift' && (!clock.test(startTime) || !clock.test(endTime) || startTime === endTime ||
+        !Number.isInteger(breakMinutes) || breakMinutes < 0))) return response({ error: 'invalid_shift' }, 400);
+  const at = time => Date.parse(workDate + 'T' + time + ':00+07:00') / 1000;
+  const start = at(kind === 'off' ? '00:00' : startTime);
+  const end = kind === 'off' ? start + 86400 : at(endTime) + (endTime < startTime ? 86400 : 0);
+  const pause = kind === 'off' ? 0 : breakMinutes;
+  if (pause * 60 >= end - start) return response({ error: 'invalid_shift' }, 400);
+  const id = crypto.randomUUID();
+  try {
+    const result = await env.HR_DB.prepare(
+      'INSERT INTO published_shifts (shift_id, employee_code, branch_id, work_date, kind, starts_at, ends_at, break_minutes, published_by) ' +
+      "SELECT ?, e.employee_code, b.branch_id, ?, ?, ?, ?, ?, ? FROM employees e JOIN branches b ON b.branch_id = ? " +
+      "WHERE e.employee_code = ? AND e.active = 1 AND e.role = 'STAFF' AND e.employee_code GLOB 'TEST-*' " +
+      "AND b.branch_id GLOB 'TEST-*' AND ((e.payroll_group = 'office') = (b.branch_id = 'TEST-OFFICE')) " +
+      "AND (? = 1 OR e.payroll_group = 'retail')"
+    ).bind(id, workDate, kind, start, end, pause, reviewer.employee_code, branchId, employeeCode,
+      reviewer.role === 'OWNER' ? 1 : 0).run();
+    if (result.meta.changes !== 1) return response({ error: 'shift_target_unavailable' }, 404);
+  } catch (error) {
+    if (String(error?.message).includes('shift_overlap')) return response({ error: 'shift_overlap' }, 409);
+    throw error;
+  }
+  return response({ shiftId: id }, 201);
+}
+
+function validLeaveDate(date) {
+  if (typeof date !== 'string') return false;
+  const parsed = new Date(date + 'T00:00:00Z');
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date;
+}
+
+const leaveChargeForYear = `CASE
+  WHEN CAST(substr(r.start_date,1,4) AS INTEGER) = g.leave_year THEN r.charged_days
+  WHEN CAST(substr(r.end_date,1,4) AS INTEGER) = g.leave_year THEN r.charged_days_end_year
+END`;
+
+function validLeaveCharge(days) {
+  return Number.isInteger(days) && days >= 0 && days <= 366;
+}
+
+async function manageLeave(request, env, viewer, operation) {
+  const db = env.HR_DB;
+  const review = operation === 'leave-queue' || operation === 'leave-decision';
+  if (review ? !canManageTestStaff(env, viewer) :
+    viewer.role !== 'STAFF' || !viewer.employee_code.startsWith('TEST-')) {
+    return response({ error: 'leave_access_required' }, 403);
+  }
+  if (operation === 'leave-list') {
+    const { results: requests } = await db.prepare(
+      'SELECT request_id, leave_type, start_date, end_date, status, charged_days, charged_days_end_year FROM leave_requests ' +
+      'WHERE employee_code = ? ORDER BY submitted_at DESC LIMIT 100'
+    ).bind(viewer.employee_code).all();
+    const year = Number(bangkokWorkDate(new Date()).slice(0, 4));
+    const { results: balances } = await db.prepare(
+      'SELECT g.leave_type, g.granted_days, g.granted_days - COALESCE(SUM(' + leaveChargeForYear + '), 0) AS remaining_days ' +
+      'FROM leave_entitlements g LEFT JOIN leave_requests r ON r.employee_code = g.employee_code ' +
+      "AND r.leave_type = g.leave_type AND r.status = 'APPROVED' " +
+      'WHERE g.employee_code = ? AND g.leave_year = ? GROUP BY g.leave_type, g.granted_days'
+    ).bind(viewer.employee_code, year).all();
+    return response({ requests, balances, year });
+  }
+  if (operation === 'leave-queue') {
+    const { results } = await db.prepare(
+      'SELECT r.request_id, r.employee_code, r.leave_type, r.start_date, r.end_date, r.reason FROM leave_requests r ' +
+      'JOIN employees e ON e.employee_code = r.employee_code ' +
+      "WHERE r.status = 'PENDING' AND e.employee_code GLOB 'TEST-*' AND (? = 1 OR e.payroll_group = 'retail') " +
+      'ORDER BY r.submitted_at LIMIT 100'
+    ).bind(viewer.role === 'OWNER' ? 1 : 0).all();
+    return response({ requests: results });
+  }
+  const data = await request.json().catch(() => null);
+  if (operation === 'leave-submit') {
+    const { type, start, end } = data ?? {};
+    const reason = typeof data?.reason === 'string' ? data.reason.trim() : '';
+    if (!['SICK', 'VACATION', 'OTHER'].includes(type) || !validLeaveDate(start) || !validLeaveDate(end) ||
+      end < start || Number(end.slice(0, 4)) - Number(start.slice(0, 4)) > 1 || reason.length > 500 ||
+      (type !== 'VACATION' && !reason)) return response({ error: 'invalid_leave' }, 400);
+    const result = await db.prepare(
+      'INSERT INTO leave_requests (request_id,employee_code,leave_type,start_date,end_date,reason,submitted_at) ' +
+      'SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM leave_requests WHERE employee_code = ? ' +
+      "AND status IN ('PENDING','APPROVED') AND start_date <= ? AND end_date >= ?)"
+    ).bind(crypto.randomUUID(), viewer.employee_code, type, start, end, reason, new Date().toISOString(),
+      viewer.employee_code, end, start).run();
+    return result.meta.changes ? response({ status: 'PENDING' }, 201) : response({ error: 'leave_overlap' }, 409);
+  }
+  if (typeof data?.id !== 'string') return response({ error: 'invalid_leave' }, 400);
+  if (operation === 'leave-cancel') {
+    const result = await db.prepare(
+      "UPDATE leave_requests SET status = 'CANCELLED' WHERE request_id = ? AND employee_code = ? AND status IN ('PENDING','APPROVED')"
+    ).bind(data.id, viewer.employee_code).run();
+    return result.meta.changes ? response({ status: 'CANCELLED' }) : response({ error: 'leave_conflict' }, 409);
+  }
+  const { decision, days, endYearDays = null } = data;
+  if (!['APPROVED', 'REJECTED'].includes(decision) || (decision === 'APPROVED' &&
+    (!validLeaveCharge(days) || (endYearDays !== null && !validLeaveCharge(endYearDays))))) {
+    return response({ error: 'invalid_leave' }, 400);
+  }
+  const charge = decision === 'APPROVED' ? days : null;
+  const result = await db.prepare(
+    `WITH input(decision, first_charge, end_charge) AS (VALUES (?, ?, ?))
+    UPDATE leave_requests AS target
+    SET status = decision, charged_days = first_charge, charged_days_end_year = end_charge,
+        reviewed_by = ?, reviewed_at = ?
+    FROM input
+    WHERE target.request_id = ? AND target.status = 'PENDING'
+      AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = target.employee_code
+        AND e.employee_code GLOB 'TEST-*' AND (? = 1 OR e.payroll_group = 'retail'))
+      AND (decision = 'REJECTED' OR (
+        (end_charge IS NOT NULL) = (substr(target.start_date,1,4) <> substr(target.end_date,1,4))
+        AND first_charge <= julianday(min(target.end_date, substr(target.start_date,1,4) || '-12-31'))
+          - julianday(target.start_date) + 1
+        AND (end_charge IS NULL OR end_charge <= julianday(target.end_date)
+          - julianday(substr(target.end_date,1,4) || '-01-01') + 1)
+        AND NOT EXISTS (
+          SELECT 1 FROM (
+            SELECT CAST(substr(target.start_date,1,4) AS INTEGER) AS charge_year, first_charge AS days
+            UNION ALL SELECT CAST(substr(target.end_date,1,4) AS INTEGER), end_charge WHERE end_charge IS NOT NULL
+          ) charges WHERE NOT EXISTS (
+            SELECT 1 FROM leave_entitlements g WHERE g.employee_code = target.employee_code
+              AND g.leave_type = target.leave_type AND g.leave_year = charges.charge_year
+              AND g.granted_days >= charges.days + COALESCE((
+                SELECT SUM(${leaveChargeForYear}) FROM leave_requests r WHERE r.employee_code = g.employee_code
+                  AND r.leave_type = g.leave_type AND r.status = 'APPROVED'
+              ), 0)
+          )
+        )
+      ))`
+  ).bind(decision, charge, decision === 'APPROVED' ? endYearDays : null, viewer.employee_code,
+    new Date().toISOString(), data.id, viewer.role === 'OWNER' ? 1 : 0).run();
+  return result.meta.changes ? response({ status: decision }) : response({ error: 'leave_conflict_or_balance' }, 409);
+}
+
+async function attendanceHistory(request, db, employee) {
+  if (!employee.employee_code.startsWith('TEST-')) return response({ error: 'test_employee_required' }, 403);
+  const selected = new URL(request.url).searchParams.get('date') ?? bangkokWorkDate(new Date());
+  let period;
+  try {
+    period = payrollWindow(employee.payroll_group, selected);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return response({ error: 'invalid_work_date' }, 400);
+  }
+  const { results } = await db.prepare(
+    'SELECT e.action, e.work_date, e.recorded_at, b.name AS branch_name FROM attendance_events e ' +
+    'JOIN branches b ON b.branch_id = e.branch_id WHERE e.employee_code = ? AND e.work_date BETWEEN ? AND ? ' +
+    'ORDER BY e.work_date DESC, e.recorded_at DESC'
+  ).bind(employee.employee_code, period.startDate, period.endDate).all();
+  const { results: leaves } = await db.prepare(
+    `SELECT start_date, end_date FROM leave_requests WHERE employee_code = ? AND status = 'APPROVED'
+     AND start_date <= ? AND end_date >= ? ORDER BY start_date DESC`
+  ).bind(employee.employee_code, period.endDate, period.startDate).all();
+  return response({ period, events: results, leaves });
+}
+
+async function staffDirectory(env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const { results } = await env.HR_DB.prepare(
+    'SELECT e.employee_code, e.payroll_group, e.role, e.active, e.home_branch_id, b.name AS branch_name, ' +
+    'a.first_name, a.last_name, a.nickname FROM employees e JOIN branches b ON b.branch_id = e.home_branch_id ' +
+    "LEFT JOIN employee_applications a ON e.employee_code = 'TEST-APP-' || a.application_id " +
+    "WHERE e.employee_code GLOB 'TEST-*' AND e.home_branch_id GLOB 'TEST-*' " +
+    "AND (? = 1 OR e.payroll_group = 'retail') " +
+    'ORDER BY (SELECT COALESCE(MIN(o.display_order), 2147483647) FROM registration_options o WHERE o.branch_id = b.branch_id), ' +
+    'b.branch_id, e.active DESC, a.first_name, e.employee_code'
+  ).bind(reviewer.role === 'OWNER' ? 1 : 0).all();
+  const { results: branches } = await env.HR_DB.prepare(
+    'SELECT branch_id, MIN(label) AS name FROM registration_options WHERE active = 1 ' +
+    "AND branch_id GLOB 'TEST-*' AND (? = 1 OR branch_id <> 'TEST-OFFICE') " +
+    'GROUP BY branch_id ORDER BY MIN(display_order), branch_id'
+  ).bind(reviewer.role === 'OWNER' ? 1 : 0).all();
+  return response({ employees: results, branches, canChangeAccess: reviewer.role === 'OWNER' });
+}
+
+async function changeStaffAccess(request, env, reviewer) {
+  if (env.HR_ENVIRONMENT !== 'staging' || reviewer.role !== 'OWNER') {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const { employeeCode, active } = await request.json().catch(() => null) ?? {};
+  if (typeof employeeCode !== 'string' || typeof active !== 'boolean') {
+    return response({ error: 'invalid_staff_access' }, 400);
+  }
+  const db = env.HR_DB;
+  const changeId = crypto.randomUUID();
+  const [record] = await db.batch([
+    db.prepare(`INSERT INTO staff_access_history (change_id, employee_code, changed_by, active, changed_at)
+      SELECT ?, employee_code, ?, ?, ? FROM employees
+      WHERE employee_code = ? AND employee_code GLOB 'TEST-*' AND home_branch_id GLOB 'TEST-*'
+        AND role = 'STAFF' AND active <> ?
+        AND (? = 1 OR COALESCE((SELECT action FROM attendance_events e WHERE e.employee_code = employees.employee_code
+                              ORDER BY recorded_at DESC, rowid DESC LIMIT 1), '') <> 'CHECK_IN')`)
+      .bind(changeId, reviewer.employee_code, Number(active), new Date().toISOString(), employeeCode, Number(active), Number(active)),
+    db.prepare(`UPDATE employees SET active = ?
+      WHERE employee_code = ? AND EXISTS (SELECT 1 FROM staff_access_history WHERE change_id = ?)`)
+      .bind(Number(active), employeeCode, changeId),
+  ]);
+  return record.meta.changes ? response({ active }) : response({ error: 'staff_access_conflict' }, 409);
+}
+
+const teamAttendanceScope = "e.employee_code GLOB 'TEST-*' AND t.branch_id GLOB 'TEST-*' " +
+  "AND (? = 1 OR (e.payroll_group = 'retail' AND t.branch_id <> 'TEST-OFFICE'))";
+
+const teamAttendanceRows = `WITH RECURSIVE
+  dates(work_date) AS (
+    SELECT ? UNION ALL SELECT date(work_date, '+1 day')
+    FROM dates WHERE date(work_date, '+1 day') <= ?
+  ),
+  report_rows AS (
+    SELECT employee_code, branch_id, work_date, action, recorded_at, event_id, rowid AS row_order
+    FROM attendance_events WHERE work_date BETWEEN ? AND ?
+    UNION ALL
+    SELECT r.employee_code, e.home_branch_id, d.work_date, 'LEAVE', NULL, NULL, 0
+    FROM dates d JOIN leave_requests r ON d.work_date BETWEEN r.start_date AND r.end_date
+    JOIN employees e ON e.employee_code = r.employee_code WHERE r.status = 'APPROVED'
+  ) `;
+
+async function teamAttendanceCalendar(request, env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const month = new URL(request.url).searchParams.get('month') ?? bangkokWorkDate(new Date()).slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return response({ error: 'invalid_work_month' }, 400);
+  const { results } = await env.HR_DB.prepare(
+    teamAttendanceRows +
+    'SELECT t.work_date, t.branch_id, b.name AS branch_name, COUNT(*) AS events FROM report_rows t ' +
+    'JOIN employees e ON e.employee_code = t.employee_code JOIN branches b ON b.branch_id = t.branch_id ' +
+    'WHERE ' + teamAttendanceScope +
+    ' GROUP BY t.work_date, t.branch_id, b.name ' +
+    'ORDER BY (SELECT COALESCE(MIN(o.display_order), 2147483647) FROM registration_options o WHERE o.branch_id = t.branch_id), ' +
+    't.branch_id, t.work_date'
+  ).bind(month + '-01', month + '-31', month + '-01', month + '-31', reviewer.role === 'OWNER' ? 1 : 0).all();
+  return response({ month, days: results });
+}
+
+async function teamAttendance(request, env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const workDate = new URL(request.url).searchParams.get('date') || bangkokWorkDate(new Date());
+  const parsed = new Date(workDate + 'T00:00:00Z');
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== workDate) {
+    return response({ error: 'invalid_work_date' }, 400);
+  }
+  const events = await readTeamAttendance(env.HR_DB, reviewer, workDate, workDate);
+  return response({ workDate, events });
+}
+
+async function readTeamAttendance(db, reviewer, start, end, group = '') {
+  const { results } = await db.prepare(
+    teamAttendanceRows +
+    'SELECT t.employee_code, t.action, t.recorded_at, t.branch_id, b.name AS branch_name, ' +
+    't.work_date, ' +
+    "CASE WHEN t.event_id GLOB 'REQUEST-*' THEN 1 ELSE 0 END AS approved_correction, " +
+    'a.first_name, a.last_name, a.nickname FROM report_rows t ' +
+    'JOIN employees e ON e.employee_code = t.employee_code JOIN branches b ON b.branch_id = t.branch_id ' +
+    "LEFT JOIN employee_applications a ON e.employee_code = 'TEST-APP-' || a.application_id " +
+    'WHERE (? = \'\' OR e.payroll_group = ?) AND ' + teamAttendanceScope + ' ' +
+    'ORDER BY (SELECT COALESCE(MIN(o.display_order), 2147483647) FROM registration_options o WHERE o.branch_id = t.branch_id), ' +
+    't.branch_id, t.work_date, t.recorded_at, t.row_order'
+  ).bind(start, end, start, end, group, group, reviewer.role === 'OWNER' ? 1 : 0).all();
+  return results;
+}
+
+const exportDay = new Intl.DateTimeFormat('th-TH-u-ca-gregory-nu-latn', {
+  timeZone: 'Asia/Bangkok', weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric',
+});
+const exportClock = new Intl.DateTimeFormat('th-TH-u-nu-latn', {
+  timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+function exportDate(value) {
+  const parts = Object.fromEntries(exportDay.formatToParts(new Date(value)).map(({type, value}) => [type, value]));
+  return parts.weekday + ' ' + parts.day + '/' + parts.month + '/' + parts.year;
+}
+
+async function teamAttendanceExport(request, env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const { searchParams } = new URL(request.url);
+  const group = searchParams.get('group');
+  const month = searchParams.get('month');
+  if (!['retail', 'office'].includes(group) || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month ?? '')) {
+    return response({ error: 'invalid_export_period' }, 400);
+  }
+  if (group === 'office' && reviewer.role !== 'OWNER') return response({ error: 'review_access_required' }, 403);
+  const { startDate, endDate } = payrollWindow(group, month + '-01');
+  const events = await readTeamAttendance(env.HR_DB, reviewer, startDate, endDate, group);
+  const headers = ['สาขา', 'รหัสพนักงาน', 'ชื่อ', 'นามสกุล', 'ชื่อเล่น', 'วันทำงาน', 'วันลงเวลา', 'เวลา (ไทย)', 'ประเภท', 'ที่มา'];
+  const branches = new Map();
+  for (const event of events) {
+    if (!branches.has(event.branch_id)) branches.set(event.branch_id, {name: event.branch_name, rows: [headers]});
+    branches.get(event.branch_id).rows.push([event.branch_name, event.employee_code, event.first_name, event.last_name, event.nickname,
+      exportDate(event.work_date), event.recorded_at ? exportDate(event.recorded_at) : '',
+      event.recorded_at ? exportClock.format(new Date(event.recorded_at)) : '',
+      { CHECK_IN: 'เข้า', CHECK_OUT: 'ออก', LEAVE: 'ลา' }[event.action],
+      event.action === 'LEAVE' ? 'ใบลาอนุมัติแล้ว' :
+        event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : 'ลงเวลาผ่านระบบ']);
+  }
+  const sheets = branches.size ? [...branches.values()] : [{name: 'ไม่มีรายการ', rows: [headers]}];
+  return new Response(attendanceWorkbook(sheets), {headers: {
+    'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'Content-Disposition': 'attachment; filename="attendance-' + group + '-' + month + '.xlsx"',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  }});
+}
+
 async function reviewApplications(request, env, reviewer, operation) {
   const owner = reviewer.role === 'OWNER';
-  const manager = reviewer.role === 'MANAGER' &&
-    String(env.HR_RETAIL_MANAGER_CODES ?? '').split(',').map(code => code.trim()).includes(reviewer.employee_code);
-  if (!reviewer.employee_code.startsWith('TEST-') || (!owner && !manager)) {
+  if (!canManageTestStaff(env, reviewer)) {
     return response({ error: 'review_access_required' }, 403);
   }
   const db = env.HR_DB;
   const scope = "o.branch_id GLOB 'TEST-*' AND (? = 1 OR o.branch_id <> 'TEST-OFFICE')";
+  if (operation === 'application-document') {
+    const id = new URL(request.url).searchParams.get('id');
+    const document = await db.prepare(
+      'SELECT a.document_mime, a.document_bytes FROM employee_applications a ' +
+      'JOIN registration_options o ON o.option_id = a.option_id ' +
+      "WHERE a.application_id = ? AND a.status = 'PENDING' AND o.active = 1 AND " + scope
+    ).bind(id, owner ? 1 : 0).first();
+    if (!document) return response({ error: 'document_not_found' }, 404);
+    const extension = { 'image/jpeg': 'jpg', 'image/png': 'png', 'application/pdf': 'pdf' }[document.document_mime];
+    return new Response(new Uint8Array(document.document_bytes), { headers: {
+      'Content-Type': document.document_mime,
+      'Content-Disposition': 'attachment; filename="application.' + extension + '"',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    } });
+  }
   if (operation === 'application-list') {
     const { results } = await db.prepare(
       "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, a.document_type " +
@@ -232,9 +651,7 @@ async function requestCheckout(request, db, employee) {
 
 async function reviewCheckout(request, env, viewer, list) {
   const owner = viewer.role === 'OWNER';
-  const retailManager = viewer.role === 'MANAGER' &&
-    String(env.HR_RETAIL_MANAGER_CODES ?? '').split(',').map(code => code.trim()).includes(viewer.employee_code);
-  if (!viewer.employee_code.startsWith('TEST-') || (!owner && !retailManager)) {
+  if (!canManageTestStaff(env, viewer)) {
     return response({ error: 'review_access_required' }, 403);
   }
   const db = env.HR_DB;
@@ -338,10 +755,11 @@ async function recordTestAttendance(request, db, employee) {
     "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT action FROM attendance_events WHERE employee_code = ? " +
     "AND work_date = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1), '') = ? " +
     "AND (? = 'CHECK_IN' OR (SELECT event_id FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1) = ?) " +
+    "AND EXISTS (SELECT 1 FROM employees WHERE employee_code = ? AND active = 1) " +
     "ON CONFLICT (employee_code, idempotency_key) DO NOTHING"
   ).bind(crypto.randomUUID(), employee.employee_code, key, action, workDate, now.toISOString(),
     employee.home_branch_id, latitude, longitude, accuracy, selfie, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN',
-    action, employee.employee_code, latest?.event_id ?? '').run();
+    action, employee.employee_code, latest?.event_id ?? '', employee.employee_code).run();
 
   const event = await db.prepare(
     'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
@@ -366,27 +784,60 @@ function liffPage(env) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HR for All | ระบบทดสอบ</title>
 <style>
-  :root { color-scheme: light; font: 16px/1.6 system-ui, "Leelawadee UI", sans-serif; color: #223d2b; background: #fff8eb; }
+  :root { color-scheme: light; font: 16px/1.6 system-ui, "Leelawadee UI", sans-serif; color: #234036; background: #fffaf0; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: linear-gradient(150deg, #eef6e6 0%, #fff8eb 70%); min-height: 100vh; }
-  main { max-width: 520px; margin: auto; padding: 24px 16px 40px; }
-  .brand { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
-  .brand strong { font-size: 1.125rem; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100vh; background: radial-gradient(ellipse at top right, #ffecd2, transparent 50%), #f5faef; }
+  main { max-width: 1000px; margin: auto; padding: clamp(12px, 3vw, 30px) clamp(12px, 4vw, 34px) 48px; }
+  .brand { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 15px; }
+  .brand strong { font-size: 1.18rem; }
+  .brand-mark { display: grid; place-items: center; inline-size: 40px; block-size: 40px; border-radius: 14px; background: #ddefc8; }
   .brand select { font: inherit; font-size: .875rem; background: #fff; border: 1px solid #9caf99; border-radius: 10px; padding: 7px; }
   .brand span { color: #516450; font-size: .875rem; }
-  .hero { padding: 22px; border-radius: 24px; background: #dfedc8; border: 1px solid #cddeb6; }
+  .brand select { margin-inline-start: auto; min-height: 40px; }
+  .hero { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: clamp(17px, 4vw, 35px); border-radius: 26px;
+    background: linear-gradient(115deg, #def2ca, #fff2cc 83%); border: 1px solid #cbdfb4; }
+  .fruit { display: grid; place-items: center; flex: 0 0 auto; width: clamp(58px, 13vw, 120px); aspect-ratio: 1;
+    border-radius: 44% 56% 52% 48%; background: #fff9e8; font-size: clamp(1.6rem, 5vw, 3.2rem); transform: rotate(9deg); }
   h1, h2, p { margin: 0; }
-  h1 { font-size: clamp(1.6rem, 7vw, 2rem); line-height: 1.35; }
+  h1 { font-size: clamp(1.35rem, 5.6vw, 2.3rem); line-height: 1.35; }
   h2 { font-size: 1.25rem; }
   .hero p { margin-top: 8px; }
-  .card { background: #fff; border: 1px solid #dce6d5; border-radius: 22px; padding: 18px; margin-top: 14px; box-shadow: 0 8px 24px #273d2410; }
+  .card { min-width: 0; background: #fff; border: 1px solid #dae7d4; border-radius: 22px; padding: clamp(14px, 3vw, 24px); margin-top: 14px; box-shadow: 0 10px 25px #273d2410; }
   .hint { color: #516450; margin: 4px 0 14px; }
   button, input { min-height: 48px; font: inherit; border-radius: 14px; }
   button { width: 100%; border: 1px solid transparent; padding: 10px 14px; background: #2c623b; color: white; font-weight: 700; cursor: pointer; }
   button:disabled { opacity: .65; cursor: wait; }
   :focus-visible { outline: 3px solid #235d4b; outline-offset: 3px; }
-  .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr)); gap: 10px; }
+  .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(142px, 100%), 1fr)); gap: 10px; }
   .checkout { background: #ffe0a7; color: #55351d; border-color: #f3ce90; }
+  .menu-group { margin-top: 16px; }
+  .menu-group h3 { margin: 0 0 8px; font-size: 1rem; color: #36513c; }
+  .menu-tile { min-height: 60px; text-align: left; background: #eef6e8; border-color: #d2e4cb; color: #21482d; }
+  .menu-tile small { display: block; margin-top: 3px; color: #516450; font-weight: 400; }
+  .menu-group:nth-child(3n+2) .menu-tile { background: #fff1dc; border-color: #f0d6b1; color: #573a23; }
+  .menu-group:nth-child(3n) .menu-tile { background: #faeced; border-color: #ecd4d8; color: #5e3944; }
+  .clock-actions button { min-height: 56px; }
+  .clock-note { margin-top: 10px; font-size: .88rem; }
+  [role="status"]:not(:empty) { overflow-wrap: anywhere; }
+  #clock-status:not(:empty) { margin: 10px 0; background: #f2f8ea; border-radius: 12px; padding: 10px; }
+  form label { display: block; margin: 10px 0; }
+  form input:not([type="checkbox"]), form select, section > label select { display: block; width: 100%; min-width: 0; min-height: 44px;
+    padding: 7px 10px; border: 1px solid #a8bca1; border-radius: 11px; background: #fcfef9; color: inherit; font: inherit; }
+  output { display: block; font-size: .88rem; color: #516450; }
+  .field-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 0 14px; }
+  @media (min-width: 720px) {
+    #hr-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 20px; }
+    #hr-links[hidden] { display: none; }
+    #sign-in, #renew-session, form > button { width: auto; min-width: 190px; }
+  }
+  .menu-back { width: auto; margin-top: 12px; }
+  .calendar-scroll { overflow-x: auto; }
+  .attendance-calendar { width: 100%; min-width: 310px; border-spacing: 3px; table-layout: fixed; }
+  .attendance-calendar th { font-size: .75rem; }
+  .attendance-calendar td { padding: 0; vertical-align: top; }
+  .attendance-calendar button { min-height: 44px; padding: 4px; font-size: .85rem; }
+  .attendance-calendar small { display: block; font-size: .68rem; }
   #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
   #capture::backdrop { background: #15281bc0; }
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
@@ -401,6 +852,7 @@ function liffPage(env) {
 <body>
 <main>
   <div class="brand">
+    <span class="brand-mark" aria-hidden="true">🍊</span>
     <strong>HR for All</strong>
     <span>ระบบทดสอบ</span>
     <select id="welcome-language" aria-label="Language / ภาษา">
@@ -410,8 +862,11 @@ function liffPage(env) {
     </select>
   </div>
   <header class="hero">
-    <h1 id="greeting">สวัสดีทีมของเรา ☀️</h1>
-    <p id="welcome-note">ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
+    <div>
+      <h1 id="greeting">สวัสดีทีมของเรา ☀️</h1>
+      <p id="welcome-note">ขอให้วันนี้เป็นวันที่ดีนะ ค่อย ๆ ทำทีละอย่าง เราเป็นกำลังใจให้ 🌿</p>
+    </div>
+    <span class="fruit" aria-hidden="true">🍓</span>
   </header>
   <section class="card" aria-label="บัญชีและสถานะ">
     <button id="sign-in" type="button">ตรวจบัญชี LINE</button>
@@ -423,6 +878,12 @@ function liffPage(env) {
     <p class="hint">รายการจะบันทึกในฐานทดสอบ</p>
     <div class="hint" id="office-workday" hidden></div>
     <p class="hint" id="latest-attendance" hidden></p>
+    <div class="actions clock-actions">
+      <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
+      <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
+    </div>
+    <p id="clock-status" role="status"></p>
+    <p class="hint clock-note">ระบบบันทึกเวลาเข้า–ออกตามเวลามาตรฐานประเทศไทย (UTC+7) จากเซิร์ฟเวอร์ การตั้งเวลาบนมือถือไม่มีผลต่อเวลาที่บันทึก</p>
     <div id="checkout-reminder" hidden>
       <p>เช็กอินมาอย่างน้อย 11 ชั่วโมงแล้ว ยังทำงานอยู่หรือลืมเช็กเอาต์?</p>
       <button class="checkout" id="still-working" type="button">ยังทำงานอยู่</button>
@@ -430,22 +891,24 @@ function liffPage(env) {
     </div>
     <form id="manual-checkout">
       <h3>ลืมเช็กเอาต์</h3>
-      <label>เวลาออกจริง (เวลาไทย) <input type="datetime-local" name="time" required></label>
+      <label>วันและเวลาออกจริง (เวลาไทย) <input type="datetime-local" name="time" required><output></output></label>
       <label>เหตุผล <input name="reason" maxlength="500" required></label>
       <button type="submit">ส่งให้หัวหน้าตรวจ</button>
     </form>
-    <div class="actions">
-      <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
-      <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
-    </div>
   </section>
+  <nav class="card" id="hr-menu" aria-label="เมนู HR" hidden>
+    <h2 id="hr-menu-title"></h2>
+    <p class="hint" id="hr-menu-scope" hidden></p>
+    <div id="hr-links"></div>
+    <button id="hr-menu-back" class="checkout menu-back" type="button" hidden>กลับหน้า Admin Center</button>
+  </nav>
   <form class="card" id="registration" hidden>
     <h2>สมัครพนักงานใหม่</h2>
     <p class="hint">หน้านี้ใช้ข้อมูลและเอกสารจำลองสำหรับทดสอบเท่านั้น เพิ่มบัญชีธนาคารภายหลังได้</p>
     <label>ชื่อ <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
     <label>นามสกุล <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
     <label>ชื่อเล่น <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
-    <label>วันเดือนปีเกิด (ไม่บังคับ) <input name="birthDate" type="date" autocomplete="bday"></label>
+    <label>วันเดือนปีเกิด (ไม่บังคับ) <input name="birthDate" type="date" autocomplete="bday"><output></output></label>
     <label><input name="birthdayGreeting" type="checkbox"> แสดงคำอวยพรเมื่อฉันเช็กอินในวันเกิด</label>
     <label>เพศ (ไม่บังคับ)
       <select name="gender"><option value="">ไม่ระบุ</option><option value="man">ชาย</option><option value="woman">หญิง</option><option value="another">เพศอื่น / นอนไบนารี</option></select>
@@ -460,6 +923,19 @@ function liffPage(env) {
     <label>รหัสผูกบัญชีทดสอบ <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
   </form>
+  <section class="card" id="staff-directory" hidden>
+    <h2>จัดการพนักงาน</h2>
+    <button id="load-staff" type="button">โหลดรายชื่อพนักงาน</button>
+    <label id="staff-branch-filter" hidden>สาขา <select id="staff-branch"></select></label>
+    <p id="staff-status" role="status"></p>
+    <ul id="staff-list"></ul>
+  </section>
+  <section class="card" id="legacy-roster-preview" hidden>
+    <h2>ตรวจรายชื่อพนักงานชุดเดิม</h2>
+    <label>สาขา <select id="legacy-roster-branch"></select></label>
+    <p id="legacy-roster-status" role="status"></p>
+    <ul id="legacy-roster-list"></ul>
+  </section>
   <section class="card" id="application-review" hidden>
     <h2>ใบสมัครพนักงานจำลอง</h2>
     <div id="application-list"></div>
@@ -467,6 +943,99 @@ function liffPage(env) {
   <section class="card" id="checkout-review" hidden>
     <h2>คำขอแก้เวลาออกงาน</h2>
     <div id="review-list"></div>
+  </section>
+  <section class="card" id="attendance-history" hidden>
+    <h2>ประวัติลงเวลาตามรอบ</h2>
+    <form id="history-form">
+      <label>เลือกวันที่ในรอบที่ต้องการดู <input type="date" name="date"><output></output></label>
+      <button type="submit">ดูรายการ</button>
+    </form>
+    <p id="history-status" role="status"></p>
+    <ul id="history-events"></ul>
+  </section>
+  <section class="card" id="my-schedule" hidden>
+    <h2>ตารางงานของฉัน</h2>
+    <form id="my-schedule-form">
+      <label>เดือน <input type="month" name="month"></label>
+      <button type="submit">ดูตารางงาน</button>
+    </form>
+    <p id="my-schedule-status" role="status"></p>
+    <div class="calendar-scroll" id="my-schedule-days"></div>
+    <p id="my-schedule-day" aria-live="polite"></p>
+  </section>
+  <section class="card" id="my-leave" hidden>
+    <h2>การลาและสิทธิ์คงเหลือ</h2>
+    <p id="leave-balances"></p>
+    <form id="leave-form">
+      <div class="field-grid">
+        <label>ประเภท <select name="type"><option value="SICK">ลาป่วย</option><option value="VACATION">ลาพักร้อน</option><option value="OTHER">อื่น ๆ</option></select></label>
+        <label>วันเริ่ม <input type="date" name="start" required><output></output></label>
+        <label>วันสิ้นสุด <input type="date" name="end" required><output></output></label>
+      </div>
+      <label>เหตุผล (เว้นว่างได้สำหรับลาพักร้อน) <input name="reason" maxlength="500"></label>
+      <button type="submit">ส่งคำขอ</button>
+    </form>
+    <p id="leave-status" role="status"></p>
+    <h3>ประวัติคำขอ</h3>
+    <div id="leave-history"></div>
+  </section>
+  <section class="card" id="leave-review" hidden>
+    <h2>อนุมัติใบลา</h2>
+    <p id="leave-review-status" role="status"></p>
+    <div id="leave-queue"></div>
+  </section>
+  <section class="card" id="shift-admin" hidden>
+    <h2>จัดตารางงานรายวัน</h2>
+    <p class="hint">เลือกพนักงานทดสอบก่อนประกาศกะ เวลาสิ้นสุดที่น้อยกว่าเวลาเริ่มจะนับเป็นวันถัดไป</p>
+    <form id="shift-admin-form">
+      <div class="field-grid">
+        <label>พนักงาน <select name="employeeCode" required></select></label>
+        <label>สาขาที่ทำงาน <select name="branchId" required></select></label>
+        <label>วันที่ทำงาน <input name="workDate" type="date" required><output></output></label>
+        <label>ประเภท <select name="kind"><option value="shift">กะทำงาน</option><option value="off">วันหยุด</option></select></label>
+      </div>
+      <div class="field-grid" id="shift-time-fields">
+        <label>เริ่ม <input name="startTime" type="time" required></label>
+        <label>สิ้นสุด <input name="endTime" type="time" required></label>
+        <label>พัก (นาที) <input name="breakMinutes" type="number" min="0" max="1439" step="1" required></label>
+      </div>
+      <button type="submit" disabled>ประกาศให้พนักงานเห็น</button>
+    </form>
+    <p id="shift-admin-status" role="status"></p>
+  </section>
+  <section class="card" id="team-attendance" hidden>
+    <h2>ข้อมูลการเข้างาน</h2>
+    <form id="attendance-calendar-form">
+      <label>เดือนในปฏิทิน <input type="month" name="month"></label>
+      <button type="submit">ดูปฏิทิน</button>
+    </form>
+    <label>สาขาในปฏิทิน <select id="attendance-calendar-branch" disabled></select></label>
+    <p id="attendance-calendar-status" role="status"></p>
+    <div class="calendar-scroll" id="attendance-calendar"></div>
+    <h3>เวลาเข้า–ออกรายวัน</h3>
+    <form id="team-attendance-form">
+      <label>วันที่ทำงาน <input type="date" name="date"><output></output></label>
+      <button type="submit">ดูรายการ</button>
+    </form>
+    <label>สาขา <select id="team-attendance-branch" disabled></select></label>
+    <p id="team-attendance-status" role="status"></p>
+    <div id="team-attendance-list"></div>
+    <details>
+      <summary>ส่งออกรายการเข้า–ออกตามรอบ</summary>
+      <form id="attendance-export-form">
+        <label>กลุ่มพนักงาน <select name="group">
+          <option value="retail">หน้าร้าน (21–20)</option>
+          <option value="office" hidden disabled>ออฟฟิศ (26–25)</option>
+        </select></label>
+        <label>เดือนที่ปิดรอบ <input name="month" type="month" required></label>
+        <button type="submit">ดาวน์โหลด Excel (.xlsx)</button>
+      </form>
+      <p id="attendance-export-status" role="status"></p>
+    </details>
+  </section>
+  <section class="card" id="hr-detail" hidden>
+    <h2 id="hr-detail-title"></h2>
+    <p id="hr-detail-note"></p>
   </section>
   <dialog id="capture">
     <h2>ถ่ายเซลฟี่ด้วยกล้องหน้า</h2>
@@ -570,6 +1139,32 @@ async function loadApplicationReview() {
     const name = document.createElement('p');
     name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label;
     item.append(name);
+    const download = document.createElement('button');
+    download.type = 'button';
+    download.textContent = 'ดาวน์โหลดเอกสารสำหรับตรวจ';
+    download.onclick = async () => {
+      download.disabled = true;
+      status.textContent = 'กำลังโหลดเอกสาร…';
+      try {
+        const result = await fetch('/api/staging/application-document?id=' + encodeURIComponent(application.application_id),
+          { headers: requestHeaders() });
+        if (!result.ok) throw new Error();
+        const url = URL.createObjectURL(await result.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = result.headers.get('Content-Disposition').split('"')[1];
+        item.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        status.textContent = 'ส่งเอกสารไปยังรายการดาวน์โหลดแล้ว';
+      } catch {
+        status.textContent = 'โหลดเอกสารไม่ได้ กรุณาตรวจสิทธิ์หรือเปิดรายการใหม่';
+      } finally {
+        download.disabled = false;
+      }
+    };
+    item.append(download);
     for (const [decision, label] of [['APPROVED', 'อนุมัติ'], ['REJECTED', 'ปฏิเสธ']]) {
       const control = document.createElement('button');
       control.type = 'button';
@@ -595,8 +1190,13 @@ const applicationStatus = { PENDING: 'ส่งใบสมัครแล้ว
 
 async function showRegistration() {
   const result = await fetch('/api/staging/registration', {headers: requestHeaders()});
-  if (!result.ok) throw new Error('registration unavailable');
   const data = await result.json();
+  if (result.status === 403 && data.error === 'employee_access_disabled') {
+    registration.hidden = true;
+    status.textContent = 'บัญชีนี้ถูกปิดสิทธิ์ กรุณาติดต่อเจ้าของระบบ';
+    return;
+  }
+  if (!result.ok) throw new Error('registration unavailable');
   if (data.application) {
     registration.hidden = true;
     status.textContent = applicationStatus[data.application.status];
@@ -668,8 +1268,695 @@ function renderWorkday(schedule, latest) {
 const manual = document.getElementById('manual-checkout');
 const review = document.getElementById('checkout-review');
 const reviewList = document.getElementById('review-list');
-const formatThaiTime = (time) => new Date(time).toLocaleString('th-TH', {timeZone: 'Asia/Bangkok'});
+const thaiDate = new Intl.DateTimeFormat('th-TH-u-ca-gregory-nu-latn', {
+  timeZone: 'Asia/Bangkok', weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric',
+});
+const thaiClock = new Intl.DateTimeFormat('th-TH', {
+  timeZone: 'Asia/Bangkok', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+function formatThaiDate(value) {
+  const parts = Object.fromEntries(thaiDate.formatToParts(new Date(value)).map(({type, value}) => [type, value]));
+  return parts.weekday + ' ' + parts.day + '/' + parts.month + '/' + parts.year;
+}
+const formatThaiTime = time => formatThaiDate(time) + ' ' + thaiClock.format(new Date(time)) + ' น.';
+for (const input of document.querySelectorAll('input[type="date"], input[type="datetime-local"]')) {
+  const form = input.form;
+  const preview = input.nextElementSibling;
+  input.addEventListener('input', () => {
+    preview.textContent = !input.value ? '' : input.type === 'date' ?
+      formatThaiDate(input.value) : formatThaiTime(input.value + '+07:00');
+  });
+  form.addEventListener('reset', () => { preview.textContent = ''; });
+}
 const requestHeaders = () => ({Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json'});
+const employeePages = [
+  ['ลงเวลา', 'test-attendance'],
+  ['ประวัติลงเวลาตามรอบ', 'attendance-history'],
+  ['ตารางงานของฉัน', 'my-schedule', 'ดูกะประจำและวันหยุด'],
+  ['การลาและสิทธิ์คงเหลือ', 'my-leave', 'ยื่นคำขอและดูผลอนุมัติ'],
+  ['ข้อมูลพนักงานของฉัน', '', 'จะแสดงประวัติที่ฝ่ายบุคคลยืนยันแล้ว'],
+  ['สลิปเงินเดือน', '', 'จะแสดงสลิปที่เผยแพร่แล้วตามรอบ'],
+];
+const managerPages = [
+  ['ภาพรวม', [
+    ['ข้อมูลการเข้างาน', 'team-attendance', 'ปฏิทินและเวลาเข้า–ออกตามสาขา'],
+    ['คำขอแก้เวลาออกงาน', 'checkout-review', 'ตรวจเวลาออกงานที่พนักงานแจ้ง'],
+  ]],
+  ['พนักงาน', [
+    ['รายชื่อพนักงาน', 'staff-directory', 'ค้นตามสาขาและดูสถานะสิทธิ์'],
+    ['อนุมัติพนักงานใหม่', 'application-review', 'ตรวจใบสมัครและเอกสารแนบ'],
+  ]],
+  ['ตารางงานและการลา', [
+    ['จัดตารางงาน', 'shift-admin', 'ประกาศกะหรือวันหยุดรายวัน'],
+    ['อนุมัติใบลา', 'leave-review', 'ตรวจคำขอลาที่ยังรออนุมัติ'],
+  ]],
+];
+const ownerPages = [
+  ['ค่าใช้จ่ายและเงินเบิก', [
+    ['ค่าใช้จ่ายพนักงาน', '', 'ค่าตรวจสุขภาพ ค่าเครื่องแบบ และวันครบหนึ่งปี'],
+    ['เบิกเงินล่วงหน้า', '', 'ยอดเบิก ยอดหัก และงวดผ่อน'],
+  ]],
+  ['เงินเดือน', [
+    ['รอบและสลิปเงินเดือน', '', 'ตรวจ ล็อก และเผยแพร่สลิปตามรอบ'],
+  ]],
+];
+const historyForm = document.getElementById('history-form');
+const myScheduleForm = document.getElementById('my-schedule-form');
+const leaveForm = document.getElementById('leave-form');
+const leaveTypes = { SICK: 'ลาป่วย', VACATION: 'ลาพักร้อน', OTHER: 'อื่น ๆ' };
+const leaveStates = { PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว', CANCELLED: 'ยกเลิกแล้ว' };
+async function leaveApi(path, data) {
+  const result = await fetch('/api/staging/' + path, { headers: requestHeaders(),
+    ...(data ? { method: 'POST', body: JSON.stringify(data) } : {}) });
+  const value = await result.json();
+  if (!result.ok) throw new Error(value.error);
+  return value;
+}
+function leaveLine(row) {
+  return leaveTypes[row.leave_type] + ' · ' + formatThaiDate(row.start_date) +
+    (row.start_date === row.end_date ? '' : ' ถึง ' + formatThaiDate(row.end_date));
+}
+async function loadLeave(isReview) {
+  const status = document.getElementById(isReview ? 'leave-review-status' : 'leave-status');
+  const list = document.getElementById(isReview ? 'leave-queue' : 'leave-history');
+  list.replaceChildren();
+  status.textContent = 'กำลังโหลดคำขอ…';
+  try {
+    const data = await leaveApi(isReview ? 'leave-review' : 'leave');
+    if (!isReview) {
+      document.getElementById('leave-balances').textContent = data.balances.length ?
+        'สิทธิ์ปี ' + data.year + ' · ' + data.balances.map(row =>
+          leaveTypes[row.leave_type] + ' เหลือ ' + row.remaining_days + ' จาก ' + row.granted_days + ' วัน').join(' · ') :
+        'ยังไม่มีข้อมูลสิทธิ์ลาของปีนี้';
+    }
+    if (!data.requests.length) list.textContent = isReview ? 'ไม่มีคำขอรออนุมัติ' : 'ยังไม่มีประวัติคำขอ';
+    for (const row of data.requests) {
+      const card = document.createElement('article');
+      card.className = 'card';
+      const info = document.createElement('p');
+      info.textContent = (isReview ? row.employee_code + ' · ' : '') + leaveLine(row) +
+        (isReview ? ' · ' + row.reason : ' · ' + leaveStates[row.status] +
+          (row.status === 'APPROVED' ? ' · ใช้สิทธิ์ ' + (row.charged_days + (row.charged_days_end_year ?? 0)) + ' วัน' : ''));
+      card.append(info);
+      const controls = isReview ? [['อนุมัติ', 'APPROVED'], ['ปฏิเสธ', 'REJECTED']] :
+        ['PENDING', 'APPROVED'].includes(row.status) ? [['ยกเลิกคำขอ', 'CANCELLED']] : [];
+      for (const [label, decision] of controls) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = label;
+        button.onclick = async () => {
+          const [daysInput, endYearInput] = card.querySelectorAll('input');
+          if (decision === 'APPROVED' && (!daysInput.reportValidity() ||
+            (endYearInput && !endYearInput.reportValidity()))) return;
+          if (!window.confirm(label + 'ใช่ไหม?')) return;
+          button.disabled = true;
+          try {
+            await leaveApi(isReview ? 'leave-review' : 'leave-cancel', {
+              id: row.request_id, decision, days: daysInput?.valueAsNumber ?? null,
+              endYearDays: endYearInput?.valueAsNumber ?? null,
+            });
+            await loadLeave(isReview);
+          } catch {
+            status.textContent = 'บันทึกไม่ได้ กรุณาตรวจสิทธิ์คงเหลือและสถานะคำขอ';
+          } finally { button.disabled = false; }
+        };
+        card.append(button);
+      }
+      if (isReview) {
+        for (const year of new Set([row.start_date.slice(0, 4), row.end_date.slice(0, 4)])) {
+          const label = document.createElement('label');
+          label.textContent = 'จำนวนวันที่ใช้สิทธิ์ปี ' + year + ' ';
+          const input = document.createElement('input');
+          input.type = 'number';
+          input.min = '0';
+          input.step = '1';
+          input.required = true;
+          label.append(input);
+          card.insertBefore(label, card.querySelector('button'));
+        }
+      }
+      list.append(card);
+    }
+    status.textContent = '';
+  } catch {
+    status.textContent = 'โหลดคำขอไม่ได้ กรุณาลองใหม่';
+  }
+}
+leaveForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const status = document.getElementById('leave-status');
+  const button = leaveForm.querySelector('button');
+  button.disabled = true;
+  status.textContent = 'กำลังส่งคำขอ…';
+  try {
+    await leaveApi('leave', Object.fromEntries(new FormData(leaveForm)));
+    leaveForm.reset();
+    await loadLeave(false);
+    status.textContent = 'ส่งคำขอแล้ว · รออนุมัติ';
+  } catch (error) {
+    status.textContent = error.message === 'leave_overlap' ? 'มีคำขอในช่วงวันดังกล่าวแล้ว' :
+      'ส่งคำขอไม่ได้ กรุณาตรวจเหตุผลและช่วงวันในปีเดียวกัน';
+  } finally { button.disabled = false; }
+});
+const shiftAdminForm = document.getElementById('shift-admin-form');
+let shiftEmployees = [];
+let shiftBranches = [];
+function updateShiftBranches() {
+  const fields = shiftAdminForm.elements;
+  const employee = shiftEmployees.find(item => item.employee_code === fields.employeeCode.value);
+  const branches = employee ? shiftBranches.filter(item =>
+    (item.branch_id === 'TEST-OFFICE') === (employee.payroll_group === 'office')) : [];
+  fields.branchId.replaceChildren(new Option('เลือกสาขา', ''), ...branches.map(item => new Option(item.name, item.branch_id)));
+  if (branches.some(item => item.branch_id === employee?.home_branch_id)) fields.branchId.value = employee.home_branch_id;
+  if (employee?.payroll_group === 'office') {
+    fields.startTime.value ||= '07:30';
+    fields.endTime.value ||= '16:30';
+    fields.breakMinutes.value ||= '60';
+  } else {
+    fields.startTime.value = fields.endTime.value = fields.breakMinutes.value = '';
+  }
+  shiftAdminForm.querySelector('button').disabled = !branches.length;
+}
+shiftAdminForm.addEventListener('change', event => {
+  if (event.target.name === 'employeeCode') updateShiftBranches();
+  if (event.target.name !== 'kind') return;
+  const off = shiftAdminForm.elements.kind.value === 'off';
+  document.getElementById('shift-time-fields').hidden = off;
+  for (const name of ['startTime', 'endTime', 'breakMinutes']) shiftAdminForm.elements[name].disabled = off;
+});
+async function loadShiftAdmin() {
+  const status = document.getElementById('shift-admin-status');
+  const employee = shiftAdminForm.elements.employeeCode;
+  shiftAdminForm.querySelector('button').disabled = true;
+  status.textContent = 'กำลังโหลดพนักงานและสาขา…';
+  try {
+    const result = await fetch('/api/staging/staff-directory', { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    const { employees, branches } = await result.json();
+    shiftEmployees = employees.filter(item => item.role === 'STAFF' && item.active);
+    shiftBranches = branches;
+    employee.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
+      [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '), item.employee_code]
+        .filter(Boolean).join(' · '), item.employee_code)));
+    status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีพนักงานที่จัดตารางได้';
+  } catch {
+    shiftEmployees = [];
+    shiftBranches = [];
+    employee.replaceChildren(new Option('โหลดรายชื่อไม่ได้', ''));
+    status.textContent = 'โหลดรายชื่อไม่ได้ กรุณากลับเมนูแล้วลองอีกครั้ง';
+  }
+  updateShiftBranches();
+}
+shiftAdminForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = shiftAdminForm.querySelector('button');
+  const status = document.getElementById('shift-admin-status');
+  const data = Object.fromEntries(new FormData(shiftAdminForm));
+  data.breakMinutes = Number(data.breakMinutes);
+  button.disabled = true;
+  status.textContent = 'กำลังประกาศตาราง…';
+  try {
+    const result = await fetch('/api/staging/publish-shift', {
+      method: 'POST', headers: requestHeaders(), body: JSON.stringify(data),
+    });
+    const { error } = await result.json();
+    status.textContent = result.ok ? 'ประกาศแล้ว · ' + formatThaiDate(data.workDate) :
+      error === 'shift_overlap' ? 'ช่วงเวลาทับกับตารางที่ประกาศแล้ว กรุณาตรวจวันและเวลา' :
+      'ประกาศไม่ได้ กรุณาตรวจสิทธิ์ สาขา และเวลาที่กรอก';
+  } catch {
+    status.textContent = 'ติดต่อระบบไม่ได้ กรุณาตรวจตารางก่อนลองใหม่';
+  } finally {
+    button.disabled = false;
+  }
+});
+async function loadMySchedule() {
+  const button = myScheduleForm.querySelector('button');
+  if (button.disabled) return;
+  const status = document.getElementById('my-schedule-status');
+  const list = document.getElementById('my-schedule-days');
+  const detail = document.getElementById('my-schedule-day');
+  button.disabled = true;
+  list.replaceChildren();
+  detail.textContent = '';
+  status.textContent = 'กำลังโหลดตารางงาน…';
+  try {
+    const selected = myScheduleForm.elements.month.value;
+    const result = await fetch('/api/staging/my-schedule' + (selected ? '?month=' + encodeURIComponent(selected) : ''),
+      {headers: requestHeaders()});
+    if (!result.ok) throw new Error();
+    const { month, days, source } = await result.json();
+    myScheduleForm.elements.month.value = month;
+    status.textContent = {
+      office_default: 'กะประจำออฟฟิศ · วันอาทิตย์ที่เข้าพิเศษต้องจัดกะเพิ่มเติม',
+      unpublished: 'ยังไม่มีตารางงานที่ประกาศสำหรับเดือนนี้',
+      calendar_unavailable: 'ยังไม่มีปฏิทินวันหยุดบริษัทของเดือนนี้',
+      approved_leave: 'มีใบลาที่อนุมัติแล้วในเดือนนี้',
+      published: 'แสดงกะที่ประกาศแล้ว · วันที่ยังไม่มีประกาศอาจแสดงกะประจำออฟฟิศ',
+    }[source];
+    if (days.length) {
+      const byDate = new Map(days.map(day => [day.workDate, day]));
+      list.append(buildMonthGrid(month, 'ปฏิทินตารางงาน', (date, number) => {
+        const day = byDate.get(date);
+        const label = {
+          standard: day.startTime + '–' + day.endTime,
+          holiday: 'หยุดบริษัท',
+          sunday: 'ยังไม่มีกะ',
+          off: 'วันหยุดตามตาราง',
+          leave: 'ลาอนุมัติแล้ว',
+          unpublished: 'รอประกาศ',
+          published: day.shifts ? day.shifts.length + ' กะ' : '',
+        }[day.kind];
+        const tile = document.createElement('button');
+        tile.type = 'button';
+        tile.className = day.kind === 'standard' ? 'menu-tile' : 'checkout';
+        tile.textContent = number;
+        const time = document.createElement('small');
+        time.textContent = label;
+        tile.append(time);
+        tile.setAttribute('aria-label', formatThaiDate(date) + ' · ' + label);
+        tile.onclick = () => {
+          const shift = day.kind === 'standard' ? label + ' น. · พัก ' + day.breakMinutes + ' นาที' : label;
+          const times = day.kind === 'published' ? day.shifts.map(item =>
+            formatThaiTime(item.startsAt) + ' ถึง ' + formatThaiTime(item.endsAt) +
+            ' · พัก ' + item.breakMinutes + ' นาที · ' + item.branch).join(' / ') : shift;
+          detail.textContent = formatThaiDate(date) + ' · ' + times;
+        };
+        return tile;
+      }));
+    }
+  } catch {
+    status.textContent = 'โหลดตารางงานไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+}
+myScheduleForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void loadMySchedule();
+});
+const teamAttendanceForm = document.getElementById('team-attendance-form');
+const calendarForm = document.getElementById('attendance-calendar-form');
+const exportForm = document.getElementById('attendance-export-form');
+exportForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = exportForm.querySelector('button');
+  const status = document.getElementById('attendance-export-status');
+  const params = new URLSearchParams(new FormData(exportForm));
+  button.disabled = true;
+  status.textContent = 'กำลังเตรียมไฟล์…';
+  try {
+    const result = await fetch('/api/staging/team-attendance-export?' + params.toString(), { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    const url = URL.createObjectURL(await result.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'attendance-' + params.get('group') + '-' + params.get('month') + '.xlsx';
+    exportForm.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = 'ส่งไฟล์ไปยังรายการดาวน์โหลดแล้ว';
+  } catch {
+    status.textContent = 'ส่งออกไม่ได้ กรุณาตรวจรอบและสิทธิ์แล้วลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+});
+function buildMonthGrid(month, label, renderDay) {
+  const table = document.createElement('table');
+  table.className = 'attendance-calendar';
+  table.setAttribute('aria-label', label);
+  const header = table.createTHead().insertRow();
+  for (const label of ['จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.', 'อา.']) {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = label;
+    header.append(cell);
+  }
+  const body = table.createTBody();
+  const date = new Date(month + '-01T00:00:00Z');
+  let row = body.insertRow();
+  for (let i = 0; i < (date.getUTCDay() + 6) % 7; i++) row.insertCell();
+  while (date.toISOString().slice(0, 7) === month) {
+    if (row.cells.length === 7) row = body.insertRow();
+    row.insertCell().append(renderDay(date.toISOString().slice(0, 10), date.getUTCDate()));
+    date.setUTCDate(date.getUTCDate() + 1);
+  }
+  return table;
+}
+
+function renderAttendanceCalendar(month, days, selectedBranch) {
+  const counts = new Map();
+  for (const day of days) {
+    if (selectedBranch && day.branch_id !== selectedBranch) continue;
+    counts.set(day.work_date, (counts.get(day.work_date) ?? 0) + day.events);
+  }
+  const table = buildMonthGrid(month, 'ปฏิทินลงเวลา', (day, number) => {
+    const count = counts.get(day) ?? 0;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = count ? '' : 'menu-tile';
+    button.textContent = number;
+    button.setAttribute('aria-label', formatThaiDate(day) + ' · ' + count + ' รายการ');
+    if (count) {
+      const label = document.createElement('small');
+      label.textContent = count + ' รายการ';
+      button.append(label);
+    }
+    button.onclick = () => {
+      const input = teamAttendanceForm.elements.date;
+      input.value = day;
+      input.dispatchEvent(new Event('input'));
+      void loadTeamAttendance(selectedBranch);
+    };
+    return button;
+  });
+  document.getElementById('attendance-calendar').replaceChildren(table);
+}
+
+async function loadAttendanceCalendar() {
+  const branch = document.getElementById('attendance-calendar-branch');
+  const status = document.getElementById('attendance-calendar-status');
+  const button = calendarForm.querySelector('button');
+  if (button.disabled) return;
+  button.disabled = true;
+  branch.disabled = true;
+  branch.onchange = null;
+  document.getElementById('attendance-calendar').replaceChildren();
+  status.textContent = 'กำลังโหลดปฏิทิน…';
+  try {
+    const value = calendarForm.elements.month.value;
+    const result = await fetch('/api/staging/team-attendance-calendar' +
+      (value ? '?month=' + encodeURIComponent(value) : ''), {headers: requestHeaders()});
+    if (!result.ok) throw new Error();
+    const { month, days } = await result.json();
+    calendarForm.elements.month.value = month;
+    const branches = new Map(days.map(day => [day.branch_id, day.branch_name]));
+    branch.replaceChildren(new Option('ทุกสาขาที่มีรายการ', ''), ...Array.from(branches,
+      ([id, name]) => new Option(name, id)));
+    branch.onchange = () => renderAttendanceCalendar(month, days, branch.value);
+    branch.disabled = branches.size === 0;
+    status.textContent = days.length ? 'เลือกวันในปฏิทินเพื่อดูเวลาเข้า–ออกและใบลาที่อนุมัติแล้ว' : 'เดือนนี้ยังไม่มีรายการ';
+    branch.onchange();
+  } catch {
+    status.textContent = 'โหลดปฏิทินไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+}
+calendarForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void loadAttendanceCalendar();
+});
+async function loadTeamAttendance(selectedBranch = '') {
+  const branch = document.getElementById('team-attendance-branch');
+  const list = document.getElementById('team-attendance-list');
+  const message = document.getElementById('team-attendance-status');
+  const button = teamAttendanceForm.querySelector('button');
+  if (button.disabled) return;
+  button.disabled = true;
+  branch.disabled = true;
+  branch.onchange = null;
+  list.replaceChildren();
+  message.textContent = 'กำลังโหลดเวลาเข้า–ออก…';
+  try {
+    const day = teamAttendanceForm.elements.date.value;
+    const result = await fetch('/api/staging/team-attendance' + (day ? '?date=' + encodeURIComponent(day) : ''),
+      {headers: requestHeaders()});
+    if (!result.ok) throw new Error();
+    const { workDate, events } = await result.json();
+    const groups = new Map();
+    for (const event of events) {
+      if (!groups.has(event.branch_id)) groups.set(event.branch_id, {name: event.branch_name, events: []});
+      groups.get(event.branch_id).events.push(event);
+    }
+    branch.replaceChildren(new Option('ทุกสาขาที่มีรายการ', ''), ...Array.from(groups,
+      ([id, group]) => new Option(group.name, id)));
+    if (selectedBranch) {
+      if (!groups.has(selectedBranch)) {
+        const calendarBranch = document.getElementById('attendance-calendar-branch');
+        branch.add(new Option(calendarBranch.selectedOptions[0]?.textContent ?? selectedBranch, selectedBranch));
+      }
+      branch.value = selectedBranch;
+    }
+    branch.onchange = () => {
+      let count = 0;
+      const cards = [];
+      for (const [id, group] of groups) {
+        if (branch.value && branch.value !== id) continue;
+        count += group.events.length;
+        const heading = document.createElement('h3');
+        heading.textContent = group.name;
+        const rows = document.createElement('ul');
+        for (const event of group.events) {
+          const row = document.createElement('li');
+          const name = event.nickname || [event.first_name, event.last_name].filter(Boolean).join(' ') || event.employee_code;
+          row.textContent = name + ' · ' + (event.action === 'LEAVE' ? 'ลาอนุมัติแล้ว' :
+            (event.action === 'CHECK_IN' ? 'เข้า ' : 'ออก ') + formatThaiTime(event.recorded_at) +
+            (event.approved_correction ? ' · พนักงานแจ้งเวลาและอนุมัติแล้ว' : ''));
+          rows.append(row);
+        }
+        cards.push(heading, rows);
+      }
+      list.replaceChildren(...cards);
+      message.textContent = formatThaiDate(workDate) + ' · ' + (count ? count + ' รายการ' : 'ไม่มีรายการ');
+    };
+    branch.disabled = groups.size === 0;
+    branch.onchange();
+  } catch {
+    message.textContent = 'โหลดข้อมูลไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+}
+teamAttendanceForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void loadTeamAttendance();
+});
+async function loadAttendanceHistory() {
+  const label = document.getElementById('history-status');
+  const list = document.getElementById('history-events');
+  const button = historyForm.querySelector('button');
+  button.disabled = true;
+  label.textContent = 'กำลังโหลดประวัติ…';
+  list.replaceChildren();
+  try {
+    const selected = historyForm.elements.date.value;
+    const result = await fetch('/api/staging/attendance-history' +
+      (selected ? '?date=' + encodeURIComponent(selected) : ''), { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    const { period, events, leaves } = await result.json();
+    const count = events.length + leaves.length;
+    label.textContent = formatThaiDate(period.startDate) + ' ถึง ' + formatThaiDate(period.endDate) +
+      ' · ' + (count ? count + ' รายการ' : 'ไม่มีรายการ');
+    const leaveItems = leaves.map(leave => {
+      const item = document.createElement('li');
+      item.textContent = 'ลาอนุมัติแล้ว · ' + formatThaiDate(leave.start_date) + ' ถึง ' + formatThaiDate(leave.end_date);
+      return item;
+    });
+    list.replaceChildren(...leaveItems, ...events.map(event => {
+      const item = document.createElement('li');
+      item.textContent = 'วันทำงาน ' + formatThaiDate(event.work_date) + ' · ' + (event.action === 'CHECK_IN' ? 'เข้า ' : 'ออก ') +
+        formatThaiTime(event.recorded_at) + ' · ' + event.branch_name;
+      return item;
+    }));
+  } catch {
+    label.textContent = 'โหลดประวัติไม่ได้ กรุณาลองอีกครั้ง';
+  } finally {
+    button.disabled = false;
+  }
+}
+historyForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void loadAttendanceHistory();
+});
+
+async function loadLegacyRoster() {
+  const status = document.getElementById('legacy-roster-status');
+  const branch = document.getElementById('legacy-roster-branch');
+  const list = document.getElementById('legacy-roster-list');
+  status.textContent = 'กำลังโหลดรายชื่อจากไฟล์เดิม…';
+  list.replaceChildren();
+  branch.disabled = true;
+  branch.onchange = null;
+  try {
+    const result = await fetch('/api/staging/legacy-roster-preview', { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    const { employees } = await result.json();
+    const branches = new Map(employees.map(person => [person.home_branch_id, person.branch_name]));
+    branch.replaceChildren(new Option('ทุกสาขา', ''), ...Array.from(branches, ([id, name]) => new Option(name, id)));
+    branch.onchange = () => {
+      const selected = employees.filter(person => !branch.value || person.home_branch_id === branch.value);
+      status.textContent = selected.length + ' จาก ' + employees.length + ' คนในไฟล์เดิม';
+      list.replaceChildren(...selected.map(person => {
+        const row = document.createElement('li');
+        row.textContent = [person.employee_code, [person.first_name, person.last_name].filter(Boolean).join(' '),
+          person.nickname, person.branch_name, person.active ? 'ใช้งาน' : 'ปิดใช้งาน'].filter(Boolean).join(' · ');
+        return row;
+      }));
+    };
+    branch.disabled = false;
+    branch.onchange();
+  } catch {
+    status.textContent = 'เปิดรายชื่อไม่ได้ กรุณาตรวจบัญชี LINE แล้วลองอีกครั้ง';
+  }
+}
+
+function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
+  const groups = employee.role === 'STAFF' ? [['งานของฉัน', employeePages]] : canManageStaff ?
+    (employee.role === 'OWNER' ? managerPages.concat(ownerPages) : managerPages) : [];
+  if (canPreviewRoster) groups.push(['ตรวจข้อมูลเดิม', [
+    ['รายชื่อพนักงานชุดเดิม', 'legacy-roster-preview', 'ทุกสาขาในไฟล์เดิม'],
+  ]]);
+  const links = document.getElementById('hr-links');
+  const detail = document.getElementById('hr-detail');
+  const title = document.getElementById('hr-menu-title');
+  const scope = document.getElementById('hr-menu-scope');
+  const back = document.getElementById('hr-menu-back');
+  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'shift-admin', 'leave-review']
+    .map(id => document.getElementById(id));
+  const homeTitle = canManageStaff ? 'HR Admin Center' : 'ศูนย์พนักงาน';
+  const officeExport = exportForm.querySelector('option[value="office"]');
+  officeExport.disabled = officeExport.hidden = employee.role !== 'OWNER';
+  if (officeExport.disabled) exportForm.elements.group.value = 'retail';
+  scope.hidden = !canManageStaff;
+  scope.textContent = employee.role === 'OWNER'
+    ? 'เจ้าของ · ดูพนักงานทุกคนในออฟฟิศ พิคมี และคาโด้ทุกสาขา'
+    : canManageStaff ? 'หัวหน้าหน้าร้าน · ดูพนักงานพิคมีและคาโด้ทุกสาขา' : '';
+  const showCenter = () => {
+    title.textContent = homeTitle;
+    back.hidden = true;
+    links.hidden = false;
+    detail.hidden = true;
+    if (canManageStaff) adminPanels.forEach(panel => { panel.hidden = true; });
+  };
+  back.onclick = () => { showCenter(); title.focus(); };
+  title.tabIndex = -1;
+  showCenter();
+  const makeTile = ([name, panel, note]) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'menu-tile';
+    button.textContent = name;
+    if (note) {
+      const description = document.createElement('small');
+      description.textContent = panel ? note : 'กำลังพัฒนา · ' + note;
+      button.append(description);
+    }
+    button.onclick = async () => {
+      const target = panel ? document.getElementById(panel) : detail;
+      if (!panel) {
+        document.getElementById('hr-detail-title').textContent = name;
+        document.getElementById('hr-detail-note').textContent = note;
+      }
+      if (canManageStaff) {
+        links.hidden = true;
+        back.hidden = false;
+      }
+      target.hidden = false;
+      target.scrollIntoView({block: 'start'});
+      if (panel === 'attendance-history') void loadAttendanceHistory();
+      if (panel === 'my-schedule') void loadMySchedule();
+      if (panel === 'shift-admin') void loadShiftAdmin();
+      if (panel === 'my-leave' || panel === 'leave-review') void loadLeave(panel === 'leave-review');
+      if (panel === 'team-attendance') {
+        void loadAttendanceCalendar();
+        void loadTeamAttendance();
+      }
+      if (panel === 'staff-directory' && !loadStaff.disabled) void loadStaffDirectory();
+      if (panel === 'legacy-roster-preview') void loadLegacyRoster();
+      try {
+        if (panel === 'application-review') await loadApplicationReview();
+        if (panel === 'checkout-review') await loadCheckoutReview();
+      } catch {
+        status.textContent = 'โหลดรายการไม่ได้ กรุณากลับหน้า Admin Center แล้วลองใหม่';
+      } finally {
+        if (canManageStaff && !links.hidden) target.hidden = true;
+      }
+    };
+    return button;
+  };
+  links.replaceChildren(...groups.map(([label, pages]) => {
+    const group = document.createElement('section');
+    group.className = 'menu-group';
+    const heading = document.createElement('h3');
+    heading.textContent = label;
+    const grid = document.createElement('div');
+    grid.className = 'actions';
+    grid.append(...pages.filter(([, panel]) => panel !== 'test-attendance' ||
+      employee.home_branch_id.startsWith('TEST-')).map(makeTile));
+    group.append(heading, grid);
+    return group;
+  }));
+  document.getElementById('hr-menu').hidden = groups.length === 0 || !employee.employee_code.startsWith('TEST-');
+}
+const staffBranch = document.getElementById('staff-branch');
+const staffList = document.getElementById('staff-list');
+const staffStatus = document.getElementById('staff-status');
+const loadStaff = document.getElementById('load-staff');
+let staff = [];
+let canChangeStaffAccess = false;
+
+function renderStaffList() {
+  const visible = staff.filter(person => !staffBranch.value || person.home_branch_id === staffBranch.value);
+  staffStatus.textContent = visible.length ? 'พบ ' + visible.length + ' คน' : 'ไม่มีพนักงานในรายการ';
+  staffList.replaceChildren(...visible.map(person => {
+    const row = document.createElement('li');
+    const name = [person.first_name, person.last_name].filter(Boolean).join(' ');
+    const nickname = person.nickname ? ' (' + person.nickname + ')' : '';
+    row.textContent = (name ? name + nickname + ' · ' : '') + person.employee_code +
+      ' · ' + person.branch_name + ' · ' + (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
+    if (canChangeStaffAccess && person.role === 'STAFF') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = person.active ? 'ปิดสิทธิ์' : 'เปิดสิทธิ์';
+      button.onclick = async () => {
+        if (!window.confirm(button.textContent + 'ของ ' + (name || person.employee_code) + ' ใช่ไหม?')) return;
+        button.disabled = true;
+        try {
+          const result = await fetch('/api/staging/staff-access', {
+            method: 'POST', headers: { ...requestHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ employeeCode: person.employee_code, active: !person.active }),
+          });
+          if (!result.ok) throw new Error();
+          await loadStaffDirectory();
+        } catch {
+          staffStatus.textContent = 'บันทึกไม่ได้ กรุณาตรวจสถานะบัญชีและรายการลงเวลาที่ค้างอยู่';
+        } finally {
+          button.disabled = false;
+        }
+      };
+      row.append(' ', button);
+    }
+    return row;
+  }));
+}
+
+staffBranch.addEventListener('change', renderStaffList);
+async function loadStaffDirectory() {
+  loadStaff.disabled = true;
+  staffStatus.textContent = 'กำลังโหลดรายชื่อ…';
+  try {
+    const result = await fetch('/api/staging/staff-directory', { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    const data = await result.json();
+    canChangeStaffAccess = data.canChangeAccess === true;
+    staff = data.employees;
+    const branches = new Map(staff.map(person => [person.home_branch_id, person.branch_name]));
+    staffBranch.replaceChildren(new Option('ทุกสาขาที่มีสิทธิ์', ''), ...Array.from(branches,
+      ([id, name]) => new Option(name, id)));
+    document.getElementById('staff-branch-filter').hidden = false;
+    renderStaffList();
+  } catch {
+    staff = [];
+    staffList.replaceChildren();
+    document.getElementById('staff-branch-filter').hidden = true;
+    staffStatus.textContent = 'โหลดรายชื่อไม่ได้ กรุณาตรวจบัญชี LINE แล้วลองใหม่';
+  } finally {
+    loadStaff.disabled = false;
+  }
+}
+loadStaff.addEventListener('click', loadStaffDirectory);
 manual.hidden = true;
 manual.addEventListener('submit', async event => {
   event.preventDefault();
@@ -738,14 +2025,15 @@ const reminder = document.getElementById('checkout-reminder');
 let reminderTimer;
 let dismissedCheckIn;
 let openCheckIn;
+let serverClock;
 
 function setOpenCheckIn(value) {
   clearTimeout(reminderTimer);
   openCheckIn = value;
   manual.hidden = !value;
   reminder.hidden = true;
-  if (!openCheckIn || dismissedCheckIn === openCheckIn) return;
-  const elapsed = Date.now() - Date.parse(openCheckIn);
+  if (!openCheckIn || !serverClock || dismissedCheckIn === openCheckIn) return;
+  const elapsed = serverClock.now + (performance.now() - serverClock.started) - Date.parse(openCheckIn);
   if (!Number.isFinite(elapsed)) return;
   const remaining = 11 * 3600000 - elapsed;
   if (remaining <= 0) reminder.hidden = false;
@@ -861,12 +2149,35 @@ function takeFreshSelfie() {
 }
 
 function readLocation() {
+  if (!navigator.geolocation) {
+    return Promise.reject(new Error('เบราว์เซอร์นี้อ่านตำแหน่งไม่ได้ กรุณาเปิดลิงก์ใน LINE บนมือถือ'));
+  }
+  const messages = {
+    1: 'ระบบถูกปฏิเสธสิทธิ์ตำแหน่ง กรุณาเปิด Location ใน Windows และอนุญาตให้เว็บไซต์อ่านตำแหน่ง',
+    2: 'เครื่องยังระบุตำแหน่งไม่ได้ ลองเปิด Wi-Fi และเปิด Location ใน Windows หรือใช้ LINE บนมือถือที่สาขา',
+    3: 'รอตำแหน่งนานเกินไป ลองใหม่ใกล้หน้าต่าง หรือใช้ LINE บนมือถือที่สาขา',
+  };
   return new Promise((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(
-      ({coords}) => resolve({latitude:coords.latitude, longitude:coords.longitude, accuracy:coords.accuracy}),
-      () => reject(new Error('อ่านตำแหน่งไม่ได้ กรุณาอนุญาตตำแหน่งและลองใหม่')),
-      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+    const read = (enableHighAccuracy) => navigator.geolocation.getCurrentPosition(
+      ({coords}) => {
+        if (coords.accuracy <= 100) {
+          resolve({latitude:coords.latitude, longitude:coords.longitude, accuracy:coords.accuracy});
+        } else if (!enableHighAccuracy) {
+          read(true);
+        } else {
+          reject(new Error('ตำแหน่งคลาดเคลื่อน ' + Math.ceil(coords.accuracy) + ' เมตร ต้องไม่เกิน 100 เมตร ลองใช้ LINE บนมือถือที่สาขา'));
+        }
+      },
+      ({code}) => {
+        if (!enableHighAccuracy && (code === 2 || code === 3)) {
+          read(true);
+        } else {
+          reject(new Error(messages[code] || 'อ่านตำแหน่งไม่ได้ ลองใช้ LINE บนมือถือที่สาขา'));
+        }
+      },
+      { enableHighAccuracy, timeout: enableHighAccuracy ? 15000 : 6000, maximumAge: 0 },
     );
+    read(false);
   });
 }
 function greetEmployee(employee) {
@@ -876,6 +2187,7 @@ function greetEmployee(employee) {
 attendance.addEventListener('click', async event => {
   const action = event.target.dataset.testAction;
   if (!action) return;
+  const status = document.getElementById('clock-status');
   const buttons = attendance.querySelectorAll('button');
   buttons.forEach(item => { item.disabled = true; });
   try {
@@ -975,15 +2287,14 @@ button.addEventListener('click', async () => {
     if (!token) throw new Error('LINE ID token missing');
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) {
-      const { employee, openCheckIn, latestAttendance, officeSchedule } = await result.json();
+      const { employee, openCheckIn, latestAttendance, officeSchedule, canManageStaff, canPreviewRoster, serverNow } = await result.json();
+      serverClock = Number.isFinite(serverNow) ? { now: serverNow, started: performance.now() } : null;
       greetEmployee(employee);
       setOpenCheckIn(openCheckIn);
       renderWorkday(officeSchedule, latestAttendance);
-      if (['OWNER', 'MANAGER'].includes(employee.role)) {
-        await Promise.all([loadCheckoutReview(), loadApplicationReview()]);
-      }
       attendance.hidden = !employee.employee_code.startsWith('TEST-') || !employee.home_branch_id.startsWith('TEST-') ||
         employee.role !== 'STAFF';
+      renderHrMenu(employee, canManageStaff, canPreviewRoster);
       status.textContent = 'ยืนยันบัญชีทดสอบสำเร็จ';
     }
     else if (result.status === 403) {
@@ -1017,6 +2328,21 @@ export default {
       ['POST /api/staging/registration', 'registration'],
       ['GET /api/staging/application-review', 'application-list'],
       ['POST /api/staging/application-review', 'application-decision'],
+      ['GET /api/staging/application-document', 'application-document'],
+      ['GET /api/staging/staff-directory', 'staff-directory'],
+      ['POST /api/staging/staff-access', 'staff-access'],
+      ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
+      ['GET /api/staging/attendance-history', 'attendance-history'],
+      ['GET /api/staging/my-schedule', 'my-schedule'],
+      ['POST /api/staging/publish-shift', 'publish-shift'],
+      ['GET /api/staging/leave', 'leave-list'],
+      ['POST /api/staging/leave', 'leave-submit'],
+      ['POST /api/staging/leave-cancel', 'leave-cancel'],
+      ['GET /api/staging/leave-review', 'leave-queue'],
+      ['POST /api/staging/leave-review', 'leave-decision'],
+      ['GET /api/staging/team-attendance', 'team-attendance'],
+      ['GET /api/staging/team-attendance-calendar', 'team-attendance-calendar'],
+      ['GET /api/staging/team-attendance-export', 'team-attendance-export'],
       ['POST /api/staging/attendance', 'attendance'],
       ['POST /api/staging/checkout-request', 'checkout-request'],
       ['GET /api/staging/checkout-review', 'review-list'],
