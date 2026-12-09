@@ -902,12 +902,21 @@ function liffPage(env) {
   .attendance-calendar td { padding: 0; vertical-align: top; }
   .attendance-calendar button { min-height: 44px; padding: 4px; font-size: .85rem; }
   .attendance-calendar small { display: block; font-size: .68rem; }
+  .staff-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .65rem; }
+  .staff-filters label { min-width: 0; margin: 0; }
+  .staff-filters input, .staff-filters select { width: 100%; }
+  #staff-search-filter { grid-column: 1 / -1; }
   #staff-list { list-style: none; padding: 0; }
-  #staff-list li { padding: .65rem 0; border-bottom: 1px solid #e5e6de; }
-  #staff-list summary { cursor: pointer; }
-  #staff-list summary small { display: block; margin: .2rem 0 0 1rem; }
-  #staff-list dl { margin: .75rem 0; display: grid; grid-template-columns: max-content 1fr; gap: .35rem .75rem; }
-  #staff-list dd { margin: 0; }
+  #staff-list > li { margin: .55rem 0; border: 1px solid #e5e6de; border-radius: 14px; }
+  #staff-list summary { min-height: 44px; padding: .65rem .8rem; cursor: pointer; }
+  #staff-list summary small { display: block; margin: .2rem 0 0 1rem; color: #4f6657; }
+  .staff-profile { padding: 0 .8rem .8rem; }
+  #staff-list dl { margin: .45rem 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .6rem; }
+  #staff-list dt { font-size: .8rem; color: #4f6657; }
+  #staff-list dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
+  .staff-archive > details { margin: .45rem 0; border: 1px solid #e5e6de; border-radius: 10px; }
+  .staff-archive > details > dl, .staff-archive > details > p { margin: 0 .8rem; padding: .55rem 0; }
+  .staff-archive > details > dl + dl { border-top: 1px solid #e5e6de; }
   #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
   #capture::backdrop { background: #15281bc0; }
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
@@ -994,14 +1003,20 @@ function liffPage(env) {
     <button type="submit">ผูกบัญชี</button>
   </form>
   <section class="card" id="staff-directory" hidden>
-    <h2>จัดการพนักงาน</h2>
-    <button id="load-staff" type="button">โหลดรายชื่อพนักงาน</button>
+    <h2>รายชื่อพนักงาน</h2>
+    <div class="staff-filters" id="staff-filters" hidden>
+    <label id="staff-search-filter">ค้นหาพนักงาน <input id="staff-search" type="search" placeholder="ชื่อ ชื่อเล่น หรือรหัสพนักงาน"></label>
     <label id="staff-source-filter" hidden>ชุดข้อมูล <select id="staff-source">
       <option value="legacy">รายชื่อเดิม</option>
       <option value="staging">บัญชีทดสอบ</option>
     </select></label>
-    <label id="staff-branch-filter" hidden>สาขา <select id="staff-branch"></select></label>
+    <label>สาขา <select id="staff-branch"></select></label>
+    <label>สถานะ <select id="staff-active">
+      <option value="">ทุกสถานะ</option><option value="1">ใช้งาน</option><option value="0">ปิดใช้งาน</option>
+    </select></label>
+    </div>
     <p id="staff-status" role="status"></p>
+    <button id="load-staff" type="button" hidden>ลองโหลดรายชื่ออีกครั้ง</button>
     <ul id="staff-list"></ul>
   </section>
   <section class="card" id="legacy-roster-preview" hidden>
@@ -1993,55 +2008,93 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
 }
 const staffBranch = document.getElementById('staff-branch');
 const staffSource = document.getElementById('staff-source');
+const staffSearch = document.getElementById('staff-search');
+const staffActive = document.getElementById('staff-active');
+const staffFilters = document.getElementById('staff-filters');
 const staffList = document.getElementById('staff-list');
 const staffStatus = document.getElementById('staff-status');
 const loadStaff = document.getElementById('load-staff');
 let staff = [];
 let legacyStaff = [];
 let canChangeStaffAccess = false;
+let staffLoaded = false;
 
 function selectStaffSource() {
   const dataset = staffSource.value === 'legacy' ? legacyStaff : staff;
   const branches = new Map(dataset.map(person => [person.home_branch_id, person.branch_name]));
+  const selected = staffBranch.value;
   staffBranch.replaceChildren(new Option('ทุกสาขา', ''), ...Array.from(branches,
     ([id, name]) => new Option(name, id)));
+  if (branches.has(selected)) staffBranch.value = selected;
   renderStaffList();
+}
+
+function staffSearchText(value) {
+  return String(value ?? '').normalize('NFKC').toLowerCase();
+}
+
+function archiveFieldValue(label, value) {
+  if (typeof value !== 'string') return value;
+  if (['วันเกิด', 'วันเริ่มงาน', 'วันหมดอายุ'].includes(label) && /^\d{4}-\d{2}-\d{2}(?:T00:00:00)?$/.test(value)) {
+    return formatThaiDate(value.slice(0, 10));
+  }
+  if (label === 'วันเวลา' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(value)) {
+    return formatThaiTime(value + '+07:00');
+  }
+  return value;
+}
+
+function staffFields(entries) {
+  const fields = document.createElement('dl');
+  for (const [label, value] of entries) {
+    const term = document.createElement('dt');
+    const description = document.createElement('dd');
+    term.textContent = label;
+    description.textContent = value === '' || value == null ? '—' : archiveFieldValue(label, value);
+    fields.append(term, description);
+  }
+  return fields;
 }
 
 function renderStaffList() {
   const legacy = staffSource.value === 'legacy';
   const dataset = legacy ? legacyStaff : staff;
-  const visible = dataset.filter(person => !staffBranch.value || person.home_branch_id === staffBranch.value);
-  staffStatus.textContent = visible.length ? 'พบ ' + visible.length + ' จาก ' + dataset.length + ' คน' : 'ไม่มีพนักงานในรายการ';
+  const terms = staffSearchText(staffSearch.value).trim().split(/\s+/).filter(Boolean);
+  const visible = dataset.filter(person => {
+    const haystack = staffSearchText([person.employee_code, person.first_name, person.last_name, person.nickname].join(' '));
+    return (!staffBranch.value || person.home_branch_id === staffBranch.value) &&
+      (!staffActive.value || String(person.active) === staffActive.value) &&
+      terms.every(term => haystack.includes(term));
+  });
+  staffStatus.textContent = visible.length ? 'พบ ' + visible.length + ' จาก ' + dataset.length + ' คน' :
+    dataset.length ? 'ไม่พบพนักงานตามตัวกรอง' : 'ไม่มีพนักงานในรายการ';
   staffList.replaceChildren(...visible.map(person => {
     const row = document.createElement('li');
     const name = [person.first_name, person.last_name].filter(Boolean).join(' ');
     const profile = document.createElement('details');
     const summary = document.createElement('summary');
-    summary.textContent = name || person.employee_code;
-    const branchName = document.createElement('small');
-    branchName.textContent = person.branch_name;
-    summary.append(branchName);
-    const fields = document.createElement('dl');
+    summary.textContent = name
+      ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
     const activeLabel = legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
-    for (const [label, value] of [['รหัสพนักงาน', person.employee_code], ['ชื่อเล่น', person.nickname],
-      ['สาขา', person.branch_name], [legacy ? 'สถานะในข้อมูลเดิม' : 'สิทธิ์บัญชี', activeLabel]]) {
-      const term = document.createElement('dt');
-      const description = document.createElement('dd');
-      term.textContent = label;
-      description.textContent = value || '—';
-      fields.append(term, description);
-    }
-    profile.append(summary, fields);
+    const meta = document.createElement('small');
+    meta.textContent = [person.employee_code, person.branch_name, activeLabel].filter(Boolean).join(' · ');
+    summary.append(meta);
+    const body = document.createElement('div');
+    body.className = 'staff-profile';
+    profile.append(summary, body);
     if (legacy) {
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = 'เปิดแฟ้มข้อมูลเดิม';
       const archive = document.createElement('div');
-      archive.setAttribute('aria-live', 'polite');
-      button.addEventListener('click', async () => {
+      archive.className = 'staff-archive';
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      const openArchive = async () => {
+        if (button.disabled || button.hidden) return;
         button.disabled = true;
-        archive.textContent = 'กำลังโหลดแฟ้มพนักงาน…';
+        button.hidden = true;
+        status.textContent = 'กำลังโหลดแฟ้มพนักงาน…';
         try {
           const result = await fetch('/api/staging/legacy-employee-record?code=' + encodeURIComponent(person.employee_code),
             { headers: requestHeaders() });
@@ -2050,25 +2103,30 @@ function renderStaffList() {
           archive.replaceChildren(...sections.map(({ title, rows }) => {
             const group = document.createElement('details');
             const label = document.createElement('summary');
-            label.textContent = title;
+            label.textContent = title + (rows.length ? ' (' + rows.length + ')' : '');
             group.append(label);
+            group.open = title === 'ข้อมูลการจ้าง';
             for (const row of rows) {
-              const values = document.createElement('p');
-              values.textContent = Object.entries(row).filter(([, value]) => value !== null && value !== '')
-                .map(([key, value]) => key + ' ' + value).join(' · ');
-              group.append(values);
+              group.append(staffFields(Object.entries(row)));
             }
-            if (!rows.length) group.append('ไม่มีข้อมูลในไฟล์เดิม');
+            if (!rows.length) {
+              const empty = document.createElement('p');
+              empty.textContent = 'ไม่มีข้อมูลในไฟล์เดิม';
+              group.append(empty);
+            }
             return group;
           }));
-          button.hidden = true;
+          status.textContent = '';
         } catch {
-          archive.textContent = 'เปิดแฟ้มข้อมูลเดิมไม่ได้ในขณะนี้';
+          status.textContent = 'เปิดแฟ้มข้อมูลเดิมไม่ได้ในขณะนี้';
+          button.hidden = false;
         } finally {
           button.disabled = false;
         }
-      });
-      profile.append(button, archive);
+      };
+      button.addEventListener('click', openArchive);
+      profile.addEventListener('toggle', () => { if (profile.open) void openArchive(); }, { once: true });
+      body.append(status, button, archive);
     }
     row.append(profile);
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF') {
@@ -2091,16 +2149,19 @@ function renderStaffList() {
           button.disabled = false;
         }
       };
-      profile.append(button);
+      body.append(button);
     }
     return row;
   }));
 }
 
 staffBranch.addEventListener('change', renderStaffList);
+staffSearch.addEventListener('input', renderStaffList);
+staffActive.addEventListener('change', renderStaffList);
 staffSource.addEventListener('change', selectStaffSource);
 async function loadStaffDirectory() {
   loadStaff.disabled = true;
+  loadStaff.hidden = true;
   staffStatus.textContent = 'กำลังโหลดรายชื่อ…';
   try {
     const result = await fetch('/api/staging/staff-directory', { headers: requestHeaders() });
@@ -2109,17 +2170,19 @@ async function loadStaffDirectory() {
     canChangeStaffAccess = data.canChangeAccess === true;
     staff = data.employees;
     legacyStaff = data.legacyEmployees;
-    staffSource.value = legacyStaff.length ? 'legacy' : 'staging';
+    if (!staffLoaded || !legacyStaff.length) staffSource.value = legacyStaff.length ? 'legacy' : 'staging';
+    staffLoaded = true;
     document.getElementById('staff-source-filter').hidden = !legacyStaff.length;
-    document.getElementById('staff-branch-filter').hidden = false;
+    staffFilters.hidden = false;
     selectStaffSource();
   } catch {
     staff = [];
     legacyStaff = [];
     staffList.replaceChildren();
-    document.getElementById('staff-branch-filter').hidden = true;
+    staffFilters.hidden = true;
     document.getElementById('staff-source-filter').hidden = true;
     staffStatus.textContent = 'โหลดรายชื่อไม่ได้ กรุณาตรวจบัญชี LINE แล้วลองใหม่';
+    loadStaff.hidden = false;
   } finally {
     loadStaff.disabled = false;
   }
