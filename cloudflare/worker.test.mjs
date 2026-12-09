@@ -524,6 +524,15 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(legacyWorkbook, /<sheet name="พิคมีและคาโด้"/);
   assert.equal((legacyWorkbook.match(/<sheet name=/g) ?? []).length, 1);
   assert.match(legacyWorkbook, /อนุมัติแก้เวลาแล้ว/);
+  db.exec('DROP INDEX attendance_adjustments_reporting');
+  const unavailable = await (await api(adjust, 'owner-token')).json();
+  assert.equal(unavailable.available, false);
+  assert.equal((await api(adjust, 'test-token', staffRequest)).status, 503);
+  const fallbackWorkbook = await api('team-attendance-export?source=legacy&group=retail&month=2026-10', 'owner-token');
+  assert.equal(fallbackWorkbook.status, 200);
+  const fallbackContent = await fallbackWorkbook.text();
+  assert.match(fallbackContent, /<sheet name="พิคมีและคาโด้"/);
+  assert.doesNotMatch(fallbackContent, /อนุมัติแก้เวลาแล้ว/);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {

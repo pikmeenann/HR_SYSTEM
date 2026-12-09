@@ -1,4 +1,4 @@
-CREATE TABLE attendance_adjustments (
+CREATE TABLE IF NOT EXISTS attendance_adjustments (
   adjustment_id TEXT PRIMARY KEY NOT NULL,
   source TEXT NOT NULL CHECK (source IN ('staging', 'legacy')),
   employee_code TEXT NOT NULL,
@@ -17,13 +17,13 @@ CREATE TABLE attendance_adjustments (
   CHECK (check_in_at IS NULL OR check_out_at IS NULL OR check_in_at < check_out_at)
 );
 
-CREATE UNIQUE INDEX attendance_adjustments_one_pending_day
+CREATE UNIQUE INDEX IF NOT EXISTS attendance_adjustments_one_pending_day
   ON attendance_adjustments (source, employee_code, work_date) WHERE decision = 'PENDING';
 
-CREATE INDEX attendance_adjustments_reporting
+CREATE INDEX IF NOT EXISTS attendance_adjustments_reporting
   ON attendance_adjustments (source, work_date, employee_code, decision);
 
-CREATE VIEW attendance_adjustment_events AS
+CREATE VIEW IF NOT EXISTS attendance_adjustment_events AS
 WITH candidates AS (
   SELECT rowid AS sequence, source, adjustment_id, employee_code, branch_id, work_date, reviewed_at,
     'CHECK_IN' AS action, check_in_at AS recorded_at
@@ -41,7 +41,7 @@ ranked AS (
 SELECT source, adjustment_id, employee_code, branch_id, work_date, action, recorded_at, sequence
 FROM ranked WHERE rank = 1;
 
-CREATE VIEW effective_attendance_events AS
+CREATE VIEW IF NOT EXISTS effective_attendance_events AS
 SELECT a.event_id, a.employee_code, a.branch_id, a.work_date, a.action, a.recorded_at, a.rowid AS row_order
 FROM attendance_events a
 WHERE NOT EXISTS (
@@ -52,7 +52,7 @@ UNION ALL
 SELECT 'ADJUSTMENT-' || adjustment_id || '-' || action, employee_code, branch_id, work_date, action, recorded_at, sequence
 FROM attendance_adjustment_events WHERE source = 'staging';
 
-CREATE VIEW effective_legacy_attendance AS
+CREATE VIEW IF NOT EXISTS effective_legacy_attendance AS
 SELECT a._source_row, a.employee_code, a.branch_id, a.date, a.datetime, a.check_type, a.photo_url, 0 AS approved_correction
 FROM legacy_archive_Attendance_Log a
 WHERE NOT EXISTS (

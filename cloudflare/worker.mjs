@@ -416,8 +416,9 @@ async function attendanceHistory(request, db, employee) {
     if (!(error instanceof RangeError)) throw error;
     return response({ error: 'invalid_work_date' }, 400);
   }
+  const tables = await attendanceReportingTables(db);
   const { results } = await db.prepare(
-    "SELECT e.action, e.work_date, e.recorded_at, b.name AS branch_name, e.event_id GLOB 'ADJUSTMENT-*' AS approved_adjustment FROM effective_attendance_events e " +
+    `SELECT e.action, e.work_date, e.recorded_at, b.name AS branch_name, e.event_id GLOB 'ADJUSTMENT-*' AS approved_adjustment FROM ${tables.staging} e ` +
     'JOIN branches b ON b.branch_id = e.branch_id WHERE e.employee_code = ? AND e.work_date BETWEEN ? AND ? ' +
     'ORDER BY e.work_date DESC, e.recorded_at DESC'
   ).bind(employee.employee_code, period.startDate, period.endDate).all();
@@ -430,12 +431,31 @@ async function attendanceHistory(request, db, employee) {
 
 const legacyAdjustmentGroup = "CASE WHEN branch_code IN ('HQ','OFFICE') THEN 'office' ELSE 'retail' END";
 
+async function attendanceReportingTables(db) {
+  const row = await db.prepare(`SELECT count(*)=6 AS ready FROM sqlite_master WHERE name IN (
+    'attendance_adjustments','attendance_adjustments_one_pending_day','attendance_adjustments_reporting',
+    'attendance_adjustment_events','effective_attendance_events','effective_legacy_attendance')`).first();
+  const ready = row?.ready === 1;
+  return {
+    ready,
+    staging: ready ? 'effective_attendance_events' : 'attendance_events',
+    stagingOrder: ready ? 'row_order' : 'rowid',
+    legacy: ready ? 'effective_legacy_attendance' : 'legacy_archive_Attendance_Log',
+    legacyApproval: ready ? 'a.approved_correction' : '0',
+  };
+}
+
 async function attendanceAdjustments(request, env, viewer, subject, operation) {
   const db = env.HR_DB;
   const canReview = canManageTestStaff(env, viewer);
   const owner = canReview && viewer.role === 'OWNER';
   const self = viewer.employee_code.startsWith('TEST-') && viewer.role === 'STAFF';
   if (!canReview && !self) return response({ error: 'review_access_required' }, 403);
+  if (!(await attendanceReportingTables(db)).ready) {
+    return operation === 'attendance-adjustment-list'
+      ? response({ requests: [], targets: [], canReview, available: false })
+      : response({ error: 'adjustments_unavailable' }, 503);
+  }
   const canUseLegacy = canReview && (!owner || await canPreviewLegacyRoster(env, viewer, subject));
   const scope = `(${self ? "r.source='staging' AND r.employee_code=?" :
     "r.requested_by=? OR ((?=1 OR r.payroll_group='retail') AND (r.source='staging' OR ?=1))"})`;
@@ -472,7 +492,7 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
     }
     return response({ requests: requests.map(row => ({ ...row, canReview: canReview && row.employee_code !== viewer.employee_code &&
       (row.source !== 'legacy' || canUseLegacy) && (owner || (row.payroll_group === 'retail' && row.requested_by !== viewer.employee_code)) })),
-    targets, canReview });
+    targets, canReview, available: true });
   }
   const data = await request.json().catch(() => null);
   if (operation === 'attendance-adjustment-review') {
@@ -612,9 +632,10 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
     return response({ error: 'invalid_legacy_history' }, 400);
   }
   const db = env.HR_DB;
+  const tables = await attendanceReportingTables(db);
   const { results: periods } = await db.prepare(
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-      (SELECT count(*) FROM effective_legacy_attendance a WHERE a.employee_code = ?
+      (SELECT count(*) FROM ${tables.legacy} a WHERE a.employee_code = ?
        AND a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS events
      FROM legacy_archive_Payroll_Period p
      WHERE date(substr(p.start_date,1,10)) IS NOT NULL AND date(substr(p.end_date,1,10)) IS NOT NULL
@@ -625,8 +646,8 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
   if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
   const { results: rows } = await db.prepare(
     `SELECT a.datetime AS recordedAt, substr(a.date,1,10) AS workDate, a.check_type AS action,
-      COALESCE(b.branch_name, a.branch_id) AS branch, a.photo_url AS url, a.approved_correction
-     FROM effective_legacy_attendance a LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
+      COALESCE(b.branch_name, a.branch_id) AS branch, a.photo_url AS url, ${tables.legacyApproval} AS approved_correction
+     FROM ${tables.legacy} a LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
      WHERE a.employee_code = ? AND a.date >= ? AND a.date < date(?, '+1 day')
      ORDER BY a.datetime DESC, a._source_row DESC`
   ).bind(code, period.startDate, period.endDate).all();
@@ -697,14 +718,14 @@ async function changeStaffAccess(request, env, reviewer) {
 const teamAttendanceScope = "e.employee_code GLOB 'TEST-*' AND t.branch_id GLOB 'TEST-*' " +
   "AND (? = 1 OR (e.payroll_group = 'retail' AND t.branch_id <> 'TEST-OFFICE'))";
 
-const teamAttendanceRows = `WITH RECURSIVE
+const teamAttendanceRows = tables => `WITH RECURSIVE
   dates(work_date) AS (
     SELECT ? UNION ALL SELECT date(work_date, '+1 day')
     FROM dates WHERE date(work_date, '+1 day') <= ?
   ),
   report_rows AS (
-    SELECT employee_code, branch_id, work_date, action, recorded_at, event_id, row_order
-    FROM effective_attendance_events WHERE work_date BETWEEN ? AND ?
+    SELECT employee_code, branch_id, work_date, action, recorded_at, event_id, ${tables.stagingOrder} AS row_order
+    FROM ${tables.staging} WHERE work_date BETWEEN ? AND ?
     UNION ALL
     SELECT r.employee_code, e.home_branch_id, d.work_date, 'LEAVE', NULL, NULL, 0
     FROM dates d JOIN leave_requests r ON d.work_date BETWEEN r.start_date AND r.end_date
@@ -712,9 +733,10 @@ const teamAttendanceRows = `WITH RECURSIVE
   ) `;
 
 async function legacyTeamCalendar(db, selected) {
+  const tables = await attendanceReportingTables(db);
   const { results: periods } = await db.prepare(
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-       EXISTS (SELECT 1 FROM effective_legacy_attendance a
+       EXISTS (SELECT 1 FROM ${tables.legacy} a
          WHERE a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
      FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
   ).all();
@@ -724,7 +746,7 @@ async function legacyTeamCalendar(db, selected) {
   const { results: days } = await db.prepare(
     `SELECT substr(a.date,1,10) AS work_date, a.branch_id, COALESCE(b.branch_name,a.branch_id) AS branch_name,
       count(*) AS events
-     FROM effective_legacy_attendance a LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
+     FROM ${tables.legacy} a LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
      WHERE a.date >= ? AND a.date < date(?, '+1 day')
      GROUP BY substr(a.date,1,10), a.branch_id, b.branch_name, b._source_row
      ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, work_date`
@@ -752,7 +774,7 @@ async function teamAttendanceCalendar(request, env, reviewer, subject) {
   const start = period?.startDate ?? month + '-01';
   const end = period?.endDate ?? month + '-31';
   const { results } = await env.HR_DB.prepare(
-    teamAttendanceRows +
+    teamAttendanceRows(await attendanceReportingTables(env.HR_DB)) +
     'SELECT t.work_date, t.branch_id, b.name AS branch_name, COUNT(*) AS events FROM report_rows t ' +
     'JOIN employees e ON e.employee_code = t.employee_code JOIN branches b ON b.branch_id = t.branch_id ' +
     "WHERE (? = '' OR e.payroll_group = ?) AND " + teamAttendanceScope +
@@ -781,11 +803,12 @@ async function teamAttendance(request, env, reviewer, subject) {
     if (reviewer.role !== 'OWNER' || !await canPreviewLegacyRoster(env, reviewer, subject)) {
       return response({ error: 'review_access_required' }, 403);
     }
+    const tables = await attendanceReportingTables(env.HR_DB);
     const { results } = await env.HR_DB.prepare(
       `SELECT a.employee_code, a.check_type AS action, a.datetime AS recorded_at, a.branch_id,
          COALESCE(b.branch_name,a.branch_id) AS branch_name, e.first_name, e.last_name, e.nickname, a.photo_url AS photoUrl,
-         a.approved_correction, a.approved_correction AS approved_adjustment
-       FROM effective_legacy_attendance a
+         ${tables.legacyApproval} AS approved_correction, ${tables.legacyApproval} AS approved_adjustment
+       FROM ${tables.legacy} a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date >= ? AND a.date < date(?, '+1 day') AND (? = '' OR a.employee_code = ?)
@@ -800,7 +823,7 @@ async function teamAttendance(request, env, reviewer, subject) {
 
 async function readTeamAttendance(db, reviewer, start, end, group = '') {
   const { results } = await db.prepare(
-    teamAttendanceRows +
+    teamAttendanceRows(await attendanceReportingTables(db)) +
     'SELECT t.employee_code, t.action, t.recorded_at, t.branch_id, b.name AS branch_name, ' +
     't.work_date, ' +
     "CASE WHEN t.event_id GLOB 'REQUEST-*' OR t.event_id GLOB 'ADJUSTMENT-*' THEN 1 ELSE 0 END AS approved_correction, " +
@@ -836,6 +859,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
     return response({ error: 'review_access_required' }, 403);
   }
   const db = env.HR_DB;
+  const tables = legacy ? await attendanceReportingTables(db) : null;
   const { results: branches } = await db.prepare(legacy
     ? `SELECT branch_id, branch_name FROM legacy_archive_Branches WHERE branch_id ${brand.legacy} ORDER BY _source_row`
     : `SELECT b.branch_id, b.name AS branch_name FROM branches b WHERE b.branch_id ${brand.staging}
@@ -864,7 +888,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   if (legacy) {
     ({ results: periods } = await db.prepare(
       `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-         EXISTS (SELECT 1 FROM effective_legacy_attendance a WHERE a.date >= substr(p.start_date,1,10)
+         EXISTS (SELECT 1 FROM ${tables.legacy} a WHERE a.date >= substr(p.start_date,1,10)
            AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
        FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
     ).all());
@@ -881,7 +905,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
       `SELECT a.employee_code, substr(a.date,1,10) AS work_date,
         min(CASE WHEN a.check_type='CHECK_IN' THEN a.datetime END) AS checkIn,
         max(CASE WHEN a.check_type='CHECK_OUT' THEN a.datetime END) AS checkOut
-       FROM effective_legacy_attendance a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
+       FROM ${tables.legacy} a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
          AND (? = '' OR a.employee_code = ?) AND a.date >= ? AND a.date < date(?, '+1 day')
        GROUP BY a.employee_code, substr(a.date,1,10)`
@@ -932,12 +956,13 @@ async function teamAttendanceExport(request, env, reviewer, subject) {
   const db = env.HR_DB;
   let events;
   if (legacy) {
+    const tables = await attendanceReportingTables(db);
     const { results } = await db.prepare(
       `SELECT a.employee_code, e.first_name, e.last_name, e.nickname,
         COALESCE(b.branch_name,a.branch_id) AS branch_name, substr(a.date,1,10) AS work_date,
         strftime('%Y-%m-%dT%H:%M:%fZ',a.datetime,'-7 hours') AS recorded_at,
-        a.check_type AS action, a.approved_correction, a.approved_correction AS approved_adjustment
-       FROM effective_legacy_attendance a
+        a.check_type AS action, ${tables.legacyApproval} AS approved_correction, ${tables.legacyApproval} AS approved_adjustment
+       FROM ${tables.legacy} a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date>=? AND a.date<date(?, '+1 day')
@@ -1471,6 +1496,7 @@ function liffPage(env) {
   </section>
   <section class="card" id="checkout-review" hidden>
     <h2>คำขอแก้เวลาเข้า–ออกงาน</h2>
+    <p id="attendance-adjustment-unavailable" hidden>ยังส่งคำขอย้อนหลังไม่ได้ ระบบกำลังเตรียมฐานข้อมูลสำหรับบันทึกคำขอ</p>
     <details id="attendance-adjustment-form-panel">
       <summary>เพิ่มคำขอเวลาเข้า–ออกย้อนหลัง</summary>
       <form id="attendance-adjustment-form">
@@ -2945,7 +2971,9 @@ function renderCheckoutDemo(decision = 'PENDING') {
 async function loadCheckoutReview() {
   const result = await fetch('/api/staging/attendance-adjustments', { headers: requestHeaders() });
   if (!result.ok) throw new Error();
-  const { requests, targets, canReview } = await result.json();
+  const { requests, targets, canReview, available } = await result.json();
+  document.getElementById('attendance-adjustment-form-panel').hidden = !available;
+  document.getElementById('attendance-adjustment-unavailable').hidden = available;
   const field = adjustmentForm.elements.employee;
   const selected = field.value;
   const targetField = document.getElementById('attendance-adjustment-target');
