@@ -416,14 +416,20 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(`
     CREATE TABLE legacy_archive_Payroll_Period (payroll_period, start_date, end_date);
     CREATE TABLE legacy_archive_Branches (_source_row, branch_id, branch_name);
-    CREATE TABLE legacy_archive_Employee_Master (employee_code, first_name, last_name, nickname, line_uid, start_date);
+    CREATE TABLE legacy_archive_Employee_Master (_source_row, employee_code, first_name, last_name, nickname,
+      line_uid, start_date, home_branch_id, position, created_at);
+    CREATE TABLE legacy_archive_Employee_Registration (employee_code, register_datetime);
     CREATE TABLE legacy_archive_Attendance_Log (_source_row, employee_code, date, datetime, check_type, branch_id, photo_url);
     INSERT INTO legacy_archive_Payroll_Period VALUES
       ('2026-09','2026-08-21T00:00:00','2026-09-20T00:00:00'),
       ('2026-10','2026-09-21T00:00:00','2026-10-20T00:00:00'),
       ('2026-11','2026-10-21T00:00:00','2026-11-20T00:00:00');
-    INSERT INTO legacy_archive_Branches VALUES (1, 'HQ', 'สำนักงานใหญ่');
-    INSERT INTO legacy_archive_Employee_Master VALUES ('LEGACY-1', 'Example', 'Staff', 'Tester', 'mock-line', '2024-12-08T00:00:00');
+    INSERT INTO legacy_archive_Branches VALUES (1, 'HQ', 'สำนักงานใหญ่'), (2, 'P CL', 'พิคมี ชิดลม'), (3, 'C CL', 'คาโด้ ชิดลม');
+    INSERT INTO legacy_archive_Employee_Master VALUES
+      (1, 'LEGACY-1', 'Example', 'Staff', 'Tester', 'mock-line', '2024-12-08T00:00:00', 'HQ', 'Staff', '2024-12-08'),
+      (2, 'LEGACY-2', 'Example', 'Two', NULL, NULL, NULL, 'P CL', 'Staff', '2024-01-01'),
+      (3, 'LEGACY-3', 'Example', 'Three', NULL, NULL, NULL, 'P CL', 'Staff', '2025-01-01');
+    INSERT INTO legacy_archive_Employee_Registration VALUES ('LEGACY-2','2025-01-20'), ('LEGACY-3','2025-01-19');
     INSERT INTO legacy_archive_Attendance_Log VALUES
       (1,'LEGACY-1','2026-09-20T00:00:00','2026-09-21T01:05:00','CHECK_OUT','HQ','https://drive.google.com/file/d/example/view'),
       (2,'LEGACY-1','2026-09-21T00:00:00','2026-09-21T08:05:00','CHECK_IN','HQ','https://example.com/photo'),
@@ -457,6 +463,19 @@ test('staging attendance persists exactly one event per action and recovers retr
     [row.nickname, row.branch_id, row.recorded_at, row.photoUrl]), [
     ['Tester', 'HQ', '2026-09-21T01:05:00', 'https://drive.google.com/file/d/example/view'],
   ]);
+  const legacyPeople = 'team-attendance-people?source=legacy&brand=pikmee&month=2026-10';
+  assert.equal((await api(legacyPeople, 'manager-token')).status, 403);
+  const peopleResult = await (await api(legacyPeople, 'owner-token')).json();
+  assert.equal(peopleResult.branch, 'P CL');
+  assert.deepEqual(peopleResult.people.map(person => person.employee_code), ['LEGACY-3', 'LEGACY-2']);
+  assert.deepEqual(peopleResult.daily.map(day => [day.employee_code, day.checkIn]), [['LEGACY-2', '2026-09-21T08:00:00']]);
+  const onePerson = await (await api(legacyPeople + '&employee=LEGACY-3', 'owner-token')).json();
+  assert.equal(onePerson.employee, 'LEGACY-3');
+  assert.deepEqual(onePerson.daily, []);
+  const legacyOffice = await (await api('team-attendance-people?source=legacy&brand=office', 'owner-token')).json();
+  assert.equal(legacyOffice.branch, '');
+  assert.deepEqual(legacyOffice.people.map(person => person.home_branch_id), ['HQ']);
+  assert.equal((await api('team-attendance-people?brand=office', 'manager-token')).status, 403);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {

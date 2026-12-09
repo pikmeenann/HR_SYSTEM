@@ -86,6 +86,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'publish-shift') return publishShift(request, env, employee);
   if (operation?.startsWith('leave-')) return manageLeave(request, env, employee, operation);
   if (operation === 'team-attendance') return teamAttendance(request, env, employee, identity.sub);
+  if (operation === 'team-attendance-people') return teamAttendancePeople(request, env, employee, identity.sub);
   if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee, identity.sub);
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
@@ -653,6 +654,9 @@ async function teamAttendance(request, env, reviewer, subject) {
   const { searchParams } = new URL(request.url);
   const workDate = searchParams.get('date') || bangkokWorkDate(new Date());
   const group = searchParams.get('group') ?? '';
+  const employee = searchParams.get('employee') ?? '';
+  const brandKey = searchParams.get('brand');
+  const brand = Object.hasOwn(attendanceBrands, brandKey) ? attendanceBrands[brandKey] : null;
   if (group && !['office', 'retail'].includes(group)) return response({ error: 'invalid_payroll_group' }, 400);
   if (group === 'office' && reviewer.role !== 'OWNER') return response({ error: 'review_access_required' }, 403);
   const parsed = new Date(workDate + 'T00:00:00Z');
@@ -669,13 +673,14 @@ async function teamAttendance(request, env, reviewer, subject) {
        FROM legacy_archive_Attendance_Log a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
-       WHERE a.date >= ? AND a.date < date(?, '+1 day')
+       WHERE a.date >= ? AND a.date < date(?, '+1 day') AND (? = '' OR a.employee_code = ?)
+       ${brand ? 'AND e.home_branch_id ' + brand.legacy : ''}
        ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.datetime, a._source_row`
-    ).bind(workDate, workDate).all();
+    ).bind(workDate, workDate, employee, employee).all();
     return response({ workDate, events: results.map(row => ({ ...row, photoUrl: isLegacyPhotoUrl(row.photoUrl) ? row.photoUrl : null })) });
   }
   const events = await readTeamAttendance(env.HR_DB, reviewer, workDate, workDate, group);
-  return response({ workDate, events });
+  return response({ workDate, events: employee ? events.filter(row => row.employee_code === employee) : events });
 }
 
 async function readTeamAttendance(db, reviewer, start, end, group = '') {
@@ -692,6 +697,94 @@ async function readTeamAttendance(db, reviewer, start, end, group = '') {
     't.branch_id, t.work_date, t.recorded_at, t.row_order'
   ).bind(start, end, start, end, group, group, reviewer.role === 'OWNER' ? 1 : 0).all();
   return results;
+}
+
+const attendanceBrands = {
+  office: { legacy: "IN ('OFFICE','HQ')", staging: "= 'TEST-OFFICE'", payroll: 'office' },
+  pikmee: { legacy: "GLOB 'P *'", staging: "GLOB 'TEST-P *'", payroll: 'retail' },
+  cado: { legacy: "GLOB 'C *'", staging: "GLOB 'TEST-C *'", payroll: 'retail' },
+};
+
+async function teamAttendancePeople(request, env, reviewer, subject) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const { searchParams } = new URL(request.url);
+  const brandKey = searchParams.get('brand');
+  const brand = Object.hasOwn(attendanceBrands, brandKey) ? attendanceBrands[brandKey] : null;
+  const month = searchParams.get('month');
+  const legacy = searchParams.get('source') === 'legacy';
+  if (!brand || (month !== null && !/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(month))) {
+    return response({ error: 'invalid_attendance_filter' }, 400);
+  }
+  if (reviewer.role !== 'OWNER' && brandKey === 'office') return response({ error: 'review_access_required' }, 403);
+  if (legacy && (reviewer.role !== 'OWNER' || !await canPreviewLegacyRoster(env, reviewer, subject))) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const db = env.HR_DB;
+  const { results: branches } = await db.prepare(legacy
+    ? `SELECT branch_id, branch_name FROM legacy_archive_Branches WHERE branch_id ${brand.legacy} ORDER BY _source_row`
+    : `SELECT b.branch_id, b.name AS branch_name FROM branches b WHERE b.branch_id ${brand.staging}
+       ORDER BY (SELECT min(display_order) FROM registration_options WHERE branch_id=b.branch_id), b.branch_id`).all();
+  const requestedBranch = searchParams.get('branch');
+  const branch = brandKey === 'office' ? '' :
+    branches.find(item => item.branch_id === requestedBranch)?.branch_id ?? branches[0]?.branch_id ?? '';
+  const { results: people } = await db.prepare(legacy
+    ? `SELECT e.employee_code, e.first_name, e.last_name, e.nickname, e.position, e.home_branch_id, b.branch_name
+       FROM legacy_archive_Employee_Master e
+       LEFT JOIN legacy_archive_Branches b ON b.branch_id=e.home_branch_id
+       WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
+       ORDER BY COALESCE((SELECT min(r.register_datetime) FROM legacy_archive_Employee_Registration r
+         WHERE r.employee_code=e.employee_code AND r.register_datetime IS NOT NULL), e.created_at, '9999'),
+         e._source_row, e.employee_code`
+    : `SELECT e.employee_code, a.first_name, a.last_name, a.nickname, e.home_branch_id, b.name AS branch_name
+       FROM employees e JOIN branches b ON b.branch_id=e.home_branch_id
+       LEFT JOIN employee_applications a ON e.employee_code='TEST-APP-' || a.application_id
+       WHERE e.active=1 AND e.role='STAFF' AND e.employee_code GLOB 'TEST-*'
+       AND e.payroll_group = '${brand.payroll}' AND e.home_branch_id ${brand.staging}
+       AND (? = '' OR e.home_branch_id = ?) ORDER BY COALESCE(a.submitted_at, '9999'), e.rowid`).bind(branch, branch).all();
+  const requestedEmployee = searchParams.get('employee');
+  const employee = people.some(person => person.employee_code === requestedEmployee) ? requestedEmployee : '';
+  let period;
+  let periods = [];
+  if (legacy) {
+    ({ results: periods } = await db.prepare(
+      `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
+         EXISTS (SELECT 1 FROM legacy_archive_Attendance_Log a WHERE a.date >= substr(p.start_date,1,10)
+           AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
+       FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
+    ).all());
+    period = month ? periods.find(item => item.month === month) : periods.find(item => item.hasEvents) ?? periods[0];
+    if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
+  } else {
+    const range = payrollWindow(brand.payroll, month ? month + '-01' : bangkokWorkDate(new Date()));
+    period = { ...range, month: range.endDate.slice(0, 7) };
+  }
+  const { startDate, endDate } = period;
+  let daily = [];
+  if (legacy) {
+    ({ results: daily } = await db.prepare(
+      `SELECT a.employee_code, substr(a.date,1,10) AS work_date,
+        min(CASE WHEN a.check_type='CHECK_IN' THEN a.datetime END) AS checkIn,
+        max(CASE WHEN a.check_type='CHECK_OUT' THEN a.datetime END) AS checkOut
+       FROM legacy_archive_Attendance_Log a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
+       WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
+         AND (? = '' OR a.employee_code = ?) AND a.date >= ? AND a.date < date(?, '+1 day')
+       GROUP BY a.employee_code, substr(a.date,1,10)`
+    ).bind(branch, branch, employee, employee, startDate, endDate).all());
+  } else {
+    const selectedCodes = new Set(people.filter(person => !employee || person.employee_code === employee).map(person => person.employee_code));
+    const dailyMap = new Map();
+    for (const row of await readTeamAttendance(db, reviewer, startDate, endDate, brand.payroll)) {
+      if (!selectedCodes.has(row.employee_code)) continue;
+      const key = row.employee_code + ':' + row.work_date;
+      if (!dailyMap.has(key)) dailyMap.set(key, { employee_code: row.employee_code, work_date: row.work_date });
+      const day = dailyMap.get(key);
+      if (row.action === 'CHECK_IN' && (!day.checkIn || row.recorded_at < day.checkIn)) day.checkIn = row.recorded_at;
+      if (row.action === 'CHECK_OUT' && (!day.checkOut || row.recorded_at > day.checkOut)) day.checkOut = row.recorded_at;
+      if (row.action === 'LEAVE') day.leave = true;
+    }
+    daily = [...dailyMap.values()];
+  }
+  return response({ branches, branch, people, employee, period, periods, daily });
 }
 
 const exportDay = new Intl.DateTimeFormat('th-TH-u-ca-gregory-nu-latn', {
@@ -821,8 +914,11 @@ async function reviewCheckout(request, env, viewer, list) {
   const db = env.HR_DB;
   if (list) {
     const { results } = await db.prepare(
-      "SELECT r.check_in_id, r.employee_code, r.requested_checkout_at, r.reason, r.decision " +
+      "SELECT r.check_in_id, r.employee_code, r.requested_checkout_at, r.reason, r.decision, " +
+      "a.recorded_at AS check_in_at, a.work_date, b.name AS branch_name, p.nickname, p.first_name, p.last_name " +
       "FROM checkout_requests r JOIN employees e ON e.employee_code = r.employee_code " +
+      "JOIN attendance_events a ON a.event_id = r.check_in_id JOIN branches b ON b.branch_id = a.branch_id " +
+      "LEFT JOIN employee_applications p ON e.employee_code = 'TEST-APP-' || p.application_id " +
       "WHERE (? = 1 OR e.payroll_group = 'retail') ORDER BY r.requested_at DESC LIMIT 100"
     ).bind(owner ? 1 : 0).all();
     return response({ requests: results });
@@ -1074,6 +1170,24 @@ function liffPage(env) {
   .attendance-calendar td { padding: 0; vertical-align: top; }
   .attendance-calendar button { min-height: 44px; padding: 4px; font-size: .85rem; }
   .attendance-calendar small { display: block; font-size: .68rem; }
+  .attendance-person { margin: 1rem 0; padding: .7rem; border: 1px solid #dbe8df; border-radius: 14px; }
+  .attendance-person > summary { cursor: pointer; padding: .35rem 0 .65rem; }
+  .attendance-person > summary > small { display: block; margin: .2rem 0 0 1rem; }
+  .attendance-person .attendance-calendar { min-width: 360px; }
+  .attendance-person .attendance-calendar button { min-height: 5.6rem; height: 100%; text-align: start; font-size: .78rem; }
+  .attendance-person .attendance-calendar button[data-state="present"] { background: #e5f5eb; color: #173c28; }
+  .attendance-person .attendance-calendar button[data-state="missing"] { background: #fff0ef; color: #703436; }
+  .attendance-person .attendance-calendar button[data-state="leave"] { background: #eaf1fc; color: #234568; }
+  .attendance-person .attendance-calendar button[data-today] { outline: 2px solid #337b57; }
+  .attendance-summary-cards { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: .4rem; margin: .45rem 0; }
+  .attendance-summary-cards div { padding: .5rem .25rem; text-align: center; background: #f2f7f1; border-radius: .6rem; overflow-wrap: anywhere; }
+  .attendance-summary-cards div:nth-child(1) { background: #fff4db; }
+  .attendance-summary-cards div:nth-child(3) { background: #fceeed; }
+  .attendance-summary-cards div:nth-child(4) { background: #edf3ff; }
+  .attendance-summary-cards small { display: block; }
+  #checkout-review article dl { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.4fr); gap: .6rem; }
+  #checkout-review article dd { margin: 0; overflow-wrap: anywhere; }
+  #checkout-demo summary { cursor: pointer; padding: .65rem 0; }
   .staff-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .65rem; }
   .staff-filters label { min-width: 0; margin: 0; }
   .staff-filters input, .staff-filters select { width: 100%; }
@@ -1220,7 +1334,13 @@ function liffPage(env) {
   </section>
   <section class="card" id="checkout-review" hidden>
     <h2>คำขอแก้เวลาออกงาน</h2>
+    <p id="checkout-review-status" role="status"></p>
     <div id="review-list"></div>
+    <details id="checkout-demo">
+      <summary>ลองดูตัวอย่างคำขอ</summary>
+      <p>ข้อมูลสมมติ กดทดลองได้โดยไม่มีผลกับเวลางาน</p>
+      <div id="checkout-demo-card"></div>
+    </details>
   </section>
   <section class="card" id="attendance-history" hidden>
     <h2>ประวัติลงเวลาตามรอบ</h2>
@@ -1290,15 +1410,17 @@ function liffPage(env) {
         <option value="legacy">ประวัติจากระบบเดิม</option>
       </select></label>
       <label id="attendance-group">กลุ่มพนักงาน <select name="group">
-        <option value="retail">หน้าร้าน (21–20)</option>
-        <option value="office" hidden disabled>ออฟฟิศ (26–25)</option>
+        <option value="office" hidden disabled>ออฟฟิศ</option>
+        <option value="pikmee" selected>พิคมี</option>
+        <option value="cado">คาโด้</option>
       </select></label>
+      <label id="attendance-branch-field">สาขา <select name="branch"></select></label>
+      <label>พนักงาน <select name="employee"><option value="">ทุกคน</option></select></label>
       <label id="attendance-month">เดือนปิดรอบ <input type="month" name="month"></label>
       <label id="attendance-legacy-period" hidden>รอบจากระบบเดิม <select name="legacyMonth"></select></label>
       <button type="submit">ดูปฏิทินตามรอบ</button>
     </form>
     <p id="attendance-calendar-period"></p>
-    <label>สาขาในปฏิทิน <select id="attendance-calendar-branch" disabled></select></label>
     <p id="attendance-calendar-status" role="status"></p>
     <div class="calendar-scroll" id="attendance-calendar"></div>
     <h3>เวลาเข้า–ออกรายวัน</h3>
@@ -1309,8 +1431,10 @@ function liffPage(env) {
     <label>สาขา <select id="team-attendance-branch" disabled></select></label>
     <p id="team-attendance-status" role="status"></p>
     <div id="team-attendance-list"></div>
-    <details id="attendance-export">
-      <summary>ส่งออกรายการเข้า–ออกตามรอบ</summary>
+  </section>
+  <section class="card" id="attendance-export" hidden>
+    <h2>ส่งออกเวลาเข้า–ออก</h2>
+    <p>ดาวน์โหลด Excel จากรายการลงเวลาทดสอบ</p>
       <form id="attendance-export-form">
         <label>กลุ่มพนักงาน <select name="group">
           <option value="retail">หน้าร้าน (21–20)</option>
@@ -1320,7 +1444,6 @@ function liffPage(env) {
         <button type="submit">ดาวน์โหลด Excel (.xlsx)</button>
       </form>
       <p id="attendance-export-status" role="status"></p>
-    </details>
   </section>
   <section class="card" id="hr-detail" hidden>
     <h2 id="hr-detail-title"></h2>
@@ -1590,6 +1713,7 @@ const managerPages = [
   ['ภาพรวม', [
     ['ข้อมูลการเข้างาน', 'team-attendance', 'ปฏิทินและเวลาเข้า–ออกตามสาขา'],
     ['คำขอแก้เวลาออกงาน', 'checkout-review', 'ตรวจเวลาออกงานที่พนักงานแจ้ง'],
+    ['ส่งออกเวลาเข้า–ออก', 'attendance-export', 'ดาวน์โหลดไฟล์ Excel แยกแท็บตามสาขา'],
   ]],
   ['พนักงาน', [
     ['รายชื่อพนักงาน', 'staff-directory', 'ค้นตามสาขาและดูสถานะสิทธิ์'],
@@ -1897,91 +2021,148 @@ function buildDateGrid(startDate, endDate, label, renderDay) {
   return table;
 }
 
-function renderAttendanceCalendar(period, days, selectedBranch) {
-  const counts = new Map();
-  for (const day of days) {
-    if (selectedBranch && day.branch_id !== selectedBranch) continue;
-    counts.set(day.work_date, (counts.get(day.work_date) ?? 0) + day.events);
+function attendancePersonName(person) {
+  return person.nickname || [person.first_name, person.last_name].filter(Boolean).join(' ') || person.employee_code;
+}
+
+function overviewTime(value, legacy) {
+  if (!value) return null;
+  const time = new Date(legacy && /T[0-9:.]+$/.test(value) ? value + '+07:00' : value);
+  return Number.isFinite(time.getTime()) ? time : null;
+}
+
+function renderPersonCalendars(period, people, daily, legacy) {
+  const byPerson = new Map();
+  for (const row of daily) {
+    if (!byPerson.has(row.employee_code)) byPerson.set(row.employee_code, new Map());
+    const checkIn = overviewTime(row.checkIn, legacy);
+    const checkOut = overviewTime(row.checkOut, legacy);
+    // Same visual estimate as the original calendar, never actual payroll OT.
+    const ot = checkIn && checkOut ? Math.max(0, Math.round((checkOut - checkIn) / 60000) - 540) : 0;
+    byPerson.get(row.employee_code).set(row.work_date, { checkIn, checkOut, ot, leave: row.leave });
   }
-  const table = buildDateGrid(period.startDate, period.endDate, 'ปฏิทินลงเวลาตามรอบ', (day, number) => {
-    const count = counts.get(day) ?? 0;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = count ? '' : 'menu-tile';
-    button.textContent = number + '/' + Number(day.slice(5, 7));
-    button.setAttribute('aria-label', formatThaiDate(day) + ' · ' + count + ' รายการ');
-    if (count) {
-      const label = document.createElement('small');
-      label.textContent = count + ' รายการ';
-      button.append(label);
+  const today = formatThaiDate(new Date());
+  document.getElementById('attendance-calendar').replaceChildren(...people.map(person => {
+    const days = byPerson.get(person.employee_code) ?? new Map();
+    const name = attendancePersonName(person);
+    const card = document.createElement('details');
+    card.className = 'attendance-person';
+    card.open = true;
+    const heading = document.createElement('summary');
+    heading.textContent = name;
+    const identity = document.createElement('small');
+    identity.textContent = [person.employee_code, person.position, person.branch_name].filter(Boolean).join(' · ');
+    heading.append(identity);
+    const stats = document.createElement('div');
+    stats.className = 'attendance-summary-cards';
+    const values = [...days.values()];
+    const otHours = values.reduce((sum, day) => sum + day.ot, 0) / 60;
+    for (const [label, value] of [['มาสาย', '—'], ['OT โดยประมาณ (ชม.)', values.some(day => day.checkIn && day.checkOut)
+      ? otHours.toFixed(2) : '—'], ['ขาดงาน', '—'], ['ลา', legacy ? '—' : values.filter(day => day.leave).length]]) {
+      const stat = document.createElement('div');
+      const metric = document.createElement('b');
+      metric.textContent = value;
+      const caption = document.createElement('small');
+      caption.textContent = label;
+      stat.append(metric, caption);
+      stats.append(stat);
     }
-    button.onclick = () => {
-      const input = teamAttendanceForm.elements.date;
-      input.value = day;
-      input.dispatchEvent(new Event('input'));
-      void loadTeamAttendance(selectedBranch);
-    };
-    return button;
-  });
-  document.getElementById('attendance-calendar').replaceChildren(table);
+    const grid = document.createElement('div');
+    grid.className = 'calendar-scroll';
+    grid.append(buildDateGrid(period.startDate, period.endDate, 'ปฏิทิน ' + name, (date, number) => {
+      const day = days.get(date);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'menu-tile';
+      button.textContent = number;
+      button.setAttribute('aria-label', name + ' · ' + formatThaiDate(date));
+      if (formatThaiDate(date) === today) button.dataset.today = '';
+      if (day) {
+        button.dataset.state = day.leave ? 'leave' : day.checkIn && day.checkOut ? 'present' : 'missing';
+        const lines = day.leave ? ['ลา'] : [
+          day.checkIn ? 'เข้า ' + thaiClock.format(day.checkIn) : 'ไม่มีเวลาเข้า',
+          day.checkOut ? 'ออก ' + thaiClock.format(day.checkOut) : 'ไม่มีเวลาออก',
+          day.ot > 0 ? 'OT~ ' + Math.floor(day.ot / 60) + ' ชม. ' + (day.ot % 60) + ' นาที' : '',
+        ];
+        for (const line of lines.filter(Boolean)) {
+          const text = document.createElement('small');
+          text.textContent = line;
+          button.append(text);
+        }
+      }
+      button.onclick = () => {
+        const input = teamAttendanceForm.elements.date;
+        input.value = date;
+        input.dispatchEvent(new Event('input'));
+        teamAttendanceForm.scrollIntoView({ block: 'start' });
+        void loadTeamAttendance('', person.employee_code);
+      };
+      return button;
+    }));
+    card.append(heading, stats, grid);
+    return card;
+  }));
 }
 
 async function loadAttendanceCalendar() {
-  const branch = document.getElementById('attendance-calendar-branch');
+  const filters = calendarForm.elements;
   const status = document.getElementById('attendance-calendar-status');
   const periodLabel = document.getElementById('attendance-calendar-period');
   const button = calendarForm.querySelector('button');
   if (button.disabled) return;
   button.disabled = true;
-  calendarForm.elements.source.disabled = true;
-  calendarForm.elements.group.disabled = true;
-  calendarForm.elements.legacyMonth.disabled = true;
-  branch.disabled = true;
-  branch.onchange = null;
+  for (const input of [filters.source, filters.group, filters.branch, filters.employee, filters.month, filters.legacyMonth]) input.disabled = true;
   document.getElementById('attendance-calendar').replaceChildren();
   periodLabel.textContent = '';
   status.textContent = 'กำลังโหลดปฏิทิน…';
   try {
-    const legacy = calendarForm.elements.source.value === 'legacy';
-    const value = legacy ? calendarForm.elements.legacyMonth.value : calendarForm.elements.month.value;
-    const params = new URLSearchParams(legacy ? { source: 'legacy' } : { group: calendarForm.elements.group.value });
+    const legacy = filters.source.value === 'legacy';
+    const value = legacy ? filters.legacyMonth.value : filters.month.value;
+    const params = new URLSearchParams({ source: filters.source.value, brand: filters.group.value,
+      branch: filters.branch.value, employee: filters.employee.value });
     if (value) params.set('month', value);
-    const result = await fetch('/api/staging/team-attendance-calendar?' + params, {headers: requestHeaders()});
+    const result = await fetch('/api/staging/team-attendance-people?' + params, {headers: requestHeaders()});
     if (!result.ok) throw new Error();
-    const { month, period, periods, days } = await result.json();
+    const { branches, branch, people, employee, period, periods, daily } = await result.json();
     if (legacy) {
-      calendarForm.elements.legacyMonth.replaceChildren(...periods.map(item => new Option(archivePeriodLabel(item), item.month)));
-      calendarForm.elements.legacyMonth.value = month;
+      filters.legacyMonth.replaceChildren(...periods.map(item => new Option(archivePeriodLabel(item), item.month)));
+      filters.legacyMonth.value = period.month;
     } else {
-      calendarForm.elements.month.value = month;
+      filters.month.value = period.month;
     }
     periodLabel.textContent = formatThaiDate(period.startDate) + ' ถึง ' + formatThaiDate(period.endDate);
-    const branches = new Map(days.map(day => [day.branch_id, day.branch_name]));
-    branch.replaceChildren(new Option('ทุกสาขาที่มีรายการ', ''), ...Array.from(branches,
-      ([id, name]) => new Option(name, id)));
-    branch.onchange = () => renderAttendanceCalendar(period, days, branch.value);
-    branch.disabled = branches.size === 0;
-    status.textContent = !days.length ? 'รอบนี้ยังไม่มีรายการ' : legacy
-      ? 'เลือกวันในปฏิทินเพื่อดูเวลาเข้า–ออกและรูปจากระบบเดิม' : 'เลือกวันในปฏิทินเพื่อดูเวลาเข้า–ออกและใบลาที่อนุมัติแล้ว';
-    branch.onchange();
+    filters.branch.replaceChildren(...branches.map(item => new Option(item.branch_name, item.branch_id)));
+    filters.branch.value = branch;
+    filters.employee.replaceChildren(new Option('ทุกคน', ''), ...people.map(person =>
+      new Option(attendancePersonName(person) + ' · ' + person.employee_code, person.employee_code)));
+    filters.employee.value = employee;
+    const shown = employee ? people.filter(person => person.employee_code === employee) : people;
+    status.textContent = shown.length ? shown.length + ' คน · OT~ คือค่าประมาณจากเวลาเข้าแรกและออกสุดท้าย หักพัก 1 ชม. และเวลาปกติ 8 ชม.'
+      : 'ไม่มีพนักงานในกลุ่มและสาขาที่เลือก';
+    renderPersonCalendars(period, shown, daily, legacy);
   } catch {
     status.textContent = 'โหลดปฏิทินไม่ได้ กรุณาลองอีกครั้ง';
   } finally {
     button.disabled = false;
-    calendarForm.elements.source.disabled = false;
-    calendarForm.elements.group.disabled = false;
-    calendarForm.elements.legacyMonth.disabled = false;
+    for (const input of [filters.source, filters.group, filters.branch, filters.employee, filters.month, filters.legacyMonth]) input.disabled = false;
   }
 }
-calendarForm.addEventListener('change', event => {
-  const { group, legacyMonth, month, source } = calendarForm.elements;
-  if (![source, group, legacyMonth].includes(event.target)) return;
-  if (event.target === group) month.value = '';
+function setAttendanceFiltersVisible() {
+  const { source, group } = calendarForm.elements;
   const legacy = source.value === 'legacy';
-  document.getElementById('attendance-group').hidden = legacy;
+  document.getElementById('attendance-branch-field').hidden = group.value === 'office';
   document.getElementById('attendance-month').hidden = legacy;
   document.getElementById('attendance-legacy-period').hidden = !legacy;
-  document.getElementById('attendance-export').hidden = legacy;
+  teamAttendanceForm.elements.date.required = legacy;
+}
+
+calendarForm.addEventListener('change', event => {
+  const { group, legacyMonth, month, source, branch, employee } = calendarForm.elements;
+  if (![source, group, branch, employee, legacyMonth, month].includes(event.target)) return;
+  if ([source, group, branch].includes(event.target)) employee.value = '';
+  if ([source, group].includes(event.target)) branch.replaceChildren();
+  if (event.target === group) month.value = '';
+  setAttendanceFiltersVisible();
   const dateInput = teamAttendanceForm.elements.date;
   dateInput.required = legacy;
   dateInput.value = '';
@@ -1996,7 +2177,7 @@ calendarForm.addEventListener('submit', event => {
   event.preventDefault();
   void loadAttendanceCalendar();
 });
-async function loadTeamAttendance(selectedBranch = '') {
+async function loadTeamAttendance(selectedBranch = '', selectedEmployee = calendarForm.elements.employee.value) {
   const branch = document.getElementById('team-attendance-branch');
   const list = document.getElementById('team-attendance-list');
   const message = document.getElementById('team-attendance-status');
@@ -2016,7 +2197,8 @@ async function loadTeamAttendance(selectedBranch = '') {
   list.replaceChildren();
   message.textContent = 'กำลังโหลดเวลาเข้า–ออก…';
   try {
-    const params = new URLSearchParams(legacy ? { source } : { group: groupFilter });
+    const params = new URLSearchParams(legacy ? { source, brand: groupFilter } : { group: groupFilter === 'office' ? 'office' : 'retail' });
+    if (selectedEmployee) params.set('employee', selectedEmployee);
     if (day) params.set('date', day);
     const result = await fetch('/api/staging/team-attendance?' + params,
       {headers: requestHeaders()});
@@ -2032,8 +2214,7 @@ async function loadTeamAttendance(selectedBranch = '') {
       ([id, group]) => new Option(group.name, id)));
     if (selectedBranch) {
       if (!groups.has(selectedBranch)) {
-        const calendarBranch = document.getElementById('attendance-calendar-branch');
-        branch.add(new Option(calendarBranch.selectedOptions[0]?.textContent ?? selectedBranch, selectedBranch));
+        branch.add(new Option(calendarForm.elements.branch.selectedOptions[0]?.textContent ?? selectedBranch, selectedBranch));
       }
       branch.value = selectedBranch;
     }
@@ -2079,7 +2260,7 @@ async function loadTeamAttendance(selectedBranch = '') {
 }
 teamAttendanceForm.addEventListener('submit', event => {
   event.preventDefault();
-  void loadTeamAttendance();
+  void loadTeamAttendance(calendarForm.elements.branch.value);
 });
 async function loadAttendanceHistory() {
   const label = document.getElementById('history-status');
@@ -2161,7 +2342,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   const title = document.getElementById('hr-menu-title');
   const scope = document.getElementById('hr-menu-scope');
   const back = document.getElementById('hr-menu-back');
-  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'shift-admin', 'leave-review']
+  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'attendance-export', 'shift-admin', 'leave-review']
     .map(id => document.getElementById(id));
   const homeTitle = canManageStaff ? 'HR Admin Center' : 'ศูนย์พนักงาน';
   const officeExport = exportForm.querySelector('option[value="office"]');
@@ -2169,10 +2350,11 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   if (officeExport.disabled) exportForm.elements.group.value = 'retail';
   const officeCalendar = calendarForm.querySelector('option[value="office"]');
   officeCalendar.disabled = officeCalendar.hidden = employee.role !== 'OWNER';
-  if (officeCalendar.disabled) calendarForm.elements.group.value = 'retail';
+  if (officeCalendar.disabled && calendarForm.elements.group.value === 'office') calendarForm.elements.group.value = 'pikmee';
   const canReviewLegacy = employee.role === 'OWNER' && canPreviewRoster;
   document.getElementById('attendance-source').hidden = !canReviewLegacy;
-  if (!canReviewLegacy) calendarForm.elements.source.value = 'staging';
+  calendarForm.elements.source.value = canReviewLegacy ? 'legacy' : 'staging';
+  setAttendanceFiltersVisible();
   scope.hidden = !canManageStaff;
   scope.textContent = employee.role === 'OWNER'
     ? 'เจ้าของ · ดูพนักงานทุกคนในออฟฟิศ พิคมี และคาโด้ทุกสาขา'
@@ -2215,7 +2397,6 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
       if (panel === 'my-leave' || panel === 'leave-review') void loadLeave(panel === 'leave-review');
       if (panel === 'team-attendance') {
         void loadAttendanceCalendar();
-        void loadTeamAttendance();
       }
       if (panel === 'staff-directory' && !loadStaff.disabled) void loadStaffDirectory();
       if (panel === 'legacy-roster-preview') void loadLegacyRoster();
@@ -2606,48 +2787,80 @@ manual.addEventListener('submit', async event => {
   }
 });
 
-async function loadCheckoutReview() {
-  const result = await fetch('/api/staging/checkout-review', {headers: requestHeaders()});
-  if (!result.ok) return;
-  const { requests } = await result.json();
-  review.hidden = false;
-  reviewList.replaceChildren();
-  if (!requests.length) reviewList.textContent = 'ยังไม่มีคำขอ';
-  for (const row of requests) {
-    const card = document.createElement('article');
-    card.className = 'card';
-    const title = document.createElement('strong');
-    title.textContent = 'พนักงานระบุเวลาเอง · ลืมเช็กเอาต์';
-    const details = document.createElement('p');
-    const states = {PENDING:'รอตรวจ', APPROVED:'อนุมัติแล้ว', REJECTED:'ปฏิเสธแล้ว'};
-    details.textContent = row.employee_code + ' · ' + formatThaiTime(row.requested_checkout_at) +
-      ' · ' + row.reason + ' · ' + states[row.decision];
-    card.append(title, details);
-    if (row.decision === 'PENDING') {
-      for (const [decision, label] of [['APPROVED', 'อนุมัติ'], ['REJECTED', 'ปฏิเสธ']]) {
-        const control = document.createElement('button');
-        control.type = 'button';
-        control.textContent = label;
-        control.onclick = async () => {
-          if (!window.confirm(label + 'คำขอนี้?')) return;
-          control.disabled = true;
-          try {
-            const changed = await fetch('/api/staging/checkout-review', {
-              method: 'POST', headers: requestHeaders(), body: JSON.stringify({ id: row.check_in_id, decision }),
-            });
-            status.textContent = changed.ok ? 'บันทึกผลตรวจแล้ว' : 'บันทึกผลไม่ได้ อาจมีการลงเวลาแล้ว';
-            await loadCheckoutReview();
-          } catch {
-            status.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
-          } finally {
-            control.disabled = false;
-          }
-        };
-        card.append(control);
-      }
-    }
-    reviewList.append(card);
+function checkoutRequestCard(row, decide) {
+  const card = document.createElement('article');
+  card.className = 'card';
+  const name = row.nickname || [row.first_name, row.last_name].filter(Boolean).join(' ') || row.employee_code;
+  const title = document.createElement('h3');
+  title.textContent = name + (name === row.employee_code ? '' : ' · ' + row.employee_code);
+  const states = { PENDING: 'รอตรวจ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว' };
+  card.append(title, staffFields([
+    ['สถานะ', states[row.decision]], ['สาขา', row.branch_name],
+    ['เวลาเข้าที่ระบบบันทึก', row.check_in_at ? formatThaiTime(row.check_in_at) : ''],
+    ['เวลาออกที่พนักงานแจ้ง', formatThaiTime(row.requested_checkout_at)], ['เหตุผล', row.reason],
+  ]));
+  if (row.decision === 'APPROVED') {
+    const note = document.createElement('p');
+    note.textContent = 'ในรายงานจะแสดงว่า “พนักงานแจ้งเวลาและอนุมัติแล้ว”';
+    card.append(note);
   }
+  if (row.decision === 'PENDING') {
+    const actions = document.createElement('div');
+    actions.className = 'actions';
+    for (const [decision, label] of [['APPROVED', 'อนุมัติเวลาออก'], ['REJECTED', 'ปฏิเสธคำขอ']]) {
+      const control = document.createElement('button');
+      control.type = 'button';
+      control.textContent = label;
+      if (decision === 'REJECTED') control.className = 'checkout';
+      control.onclick = () => decide(decision, label, actions);
+      actions.append(control);
+    }
+    card.append(actions);
+  }
+  return card;
+}
+
+const checkoutDemo = {
+  employee_code: 'DEMO-01', nickname: 'พนักงานตัวอย่าง', branch_name: 'สาขาตัวอย่าง',
+  check_in_at: '2026-12-08T03:00:00Z', requested_checkout_at: '2026-12-08T12:30:00Z',
+  reason: 'ลืมกดเช็กเอาต์ตอนปิดร้าน', decision: 'PENDING',
+};
+function renderCheckoutDemo(decision = 'PENDING') {
+  const target = document.getElementById('checkout-demo-card');
+  target.replaceChildren(checkoutRequestCard({ ...checkoutDemo, decision }, next => renderCheckoutDemo(next)));
+  if (decision !== 'PENDING') {
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = 'ทดลองใหม่';
+    reset.onclick = () => renderCheckoutDemo();
+    target.append(reset);
+  }
+}
+
+async function loadCheckoutReview() {
+  const result = await fetch('/api/staging/checkout-review', { headers: requestHeaders() });
+  if (!result.ok) throw new Error();
+  const { requests } = await result.json();
+  const feedback = document.getElementById('checkout-review-status');
+  review.hidden = false;
+  reviewList.replaceChildren(...requests.map(row => checkoutRequestCard(row, async (decision, label, actions) => {
+    if (!window.confirm(label + 'นี้?')) return;
+    const controls = [...actions.querySelectorAll('button')];
+    controls.forEach(control => { control.disabled = true; });
+    try {
+      const changed = await fetch('/api/staging/checkout-review', {
+        method: 'POST', headers: requestHeaders(), body: JSON.stringify({ id: row.check_in_id, decision }),
+      });
+      if (changed.ok) await loadCheckoutReview();
+      feedback.textContent = changed.ok ? 'บันทึกผลตรวจแล้ว' : 'บันทึกผลไม่ได้ อาจมีการลงเวลาแล้ว';
+    } catch {
+      feedback.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
+    } finally {
+      controls.forEach(control => { control.disabled = false; });
+    }
+  })));
+  if (!requests.length) reviewList.textContent = 'ยังไม่มีคำขอจริง';
+  renderCheckoutDemo();
 }
 const reminder = document.getElementById('checkout-reminder');
 let reminderTimer;
@@ -3004,6 +3217,7 @@ export default {
       ['POST /api/staging/leave-review', 'leave-decision'],
       ['GET /api/staging/team-attendance', 'team-attendance'],
       ['GET /api/staging/team-attendance-calendar', 'team-attendance-calendar'],
+      ['GET /api/staging/team-attendance-people', 'team-attendance-people'],
       ['GET /api/staging/team-attendance-export', 'team-attendance-export'],
       ['POST /api/staging/attendance', 'attendance'],
       ['POST /api/staging/checkout-request', 'checkout-request'],
