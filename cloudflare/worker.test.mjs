@@ -246,8 +246,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.mock.timers.setTime(Date.parse('2026-12-09T12:00:00Z'));
   assert.equal((await (await api('leave', 'test-token')).json()).balances[0].remaining_days, 5);
   const allowed = await preview('manager-token');
-  assert.equal(allowed.status, 200);
-  assert.equal((await allowed.json()).employees[0].employee_code, 'LEGACY-1');
+  assert.equal(allowed.status, 403);
   t.mock.timers.setTime(Date.parse('2026-12-10T01:00:00Z'));
   const forgotten = await write('CHECK_IN', '00000000-0000-0000-0000-000000000005');
   const event = (await forgotten.json()).event;
@@ -257,14 +256,14 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('team-attendance?date=2026-02-30', 'owner-token')).status, 400);
   const ownerDay = await (await api(daily, 'owner-token')).json();
   assert.deepEqual(ownerDay.events.map(row => row.branch_id), ['TEST-OFFICE', 'TEST-P CL']);
-  assert.deepEqual((await (await api(daily, 'manager-token')).json()).events.map(row => row.branch_id), ['TEST-P CL']);
+  assert.deepEqual((await (await api(daily, 'manager-token')).json()).events, []);
   const calendar = 'team-attendance-calendar?month=2026-12';
   assert.equal((await api(calendar, 'test-token')).status, 403);
   assert.equal((await api('team-attendance-calendar?month=2026-13', 'owner-token')).status, 400);
   const month = await (await api(calendar, 'owner-token')).json();
   assert.deepEqual([...new Set(month.days.map(row => row.branch_id))], ['TEST-OFFICE', 'TEST-P CL']);
   const managerMonth = await (await api(calendar, 'manager-token')).json();
-  assert.deepEqual(managerMonth.days.map(row => [row.work_date, row.branch_id, row.events]), [['2026-12-10', 'TEST-P CL', 1]]);
+  assert.deepEqual(managerMonth.days, []);
   const officeCalendar = calendar + '&group=office';
   const retailCalendar = calendar + '&group=retail';
   assert.equal((await api(officeCalendar, 'manager-token')).status, 403);
@@ -332,7 +331,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   const ownerStaff = (await (await api('staff-directory', 'owner-token')).json()).employees;
   const managerStaff = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(ownerStaff.some(person => person.nickname === 'Tester' && person.payroll_group === 'office'));
-  assert.ok(managerStaff.length > 0);
+  assert.equal(managerStaff.length, 0);
   assert.ok(managerStaff.every(person => person.payroll_group === 'retail'));
   assert.ok(ownerStaff.every(person => !Object.hasOwn(person, 'line_user_id')));
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 409);
@@ -423,7 +422,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     CREATE TABLE legacy_archive_Payroll_Period (payroll_period, start_date, end_date);
     CREATE TABLE legacy_archive_Branches (_source_row, branch_id, branch_name);
     CREATE TABLE legacy_archive_Employee_Master (_source_row, employee_code, first_name, last_name, nickname,
-      line_uid, start_date, home_branch_id, position, created_at);
+      line_uid, start_date, home_branch_id, position, created_at, role);
     CREATE TABLE legacy_archive_Employee_Registration (employee_code, register_datetime);
     CREATE TABLE legacy_archive_Attendance_Log (_source_row, employee_code, date, datetime, check_type, branch_id, photo_url);
     INSERT INTO legacy_archive_Payroll_Period VALUES
@@ -432,9 +431,9 @@ test('staging attendance persists exactly one event per action and recovers retr
       ('2026-11','2026-10-21T00:00:00','2026-11-20T00:00:00');
     INSERT INTO legacy_archive_Branches VALUES (1, 'HQ', 'สำนักงานใหญ่'), (2, 'P CL', 'พิคมี ชิดลม'), (3, 'C CL', 'คาโด้ ชิดลม');
     INSERT INTO legacy_archive_Employee_Master VALUES
-      (1, 'LEGACY-1', 'Example', 'Staff', 'Tester', 'mock-line', '2024-12-08T00:00:00', 'HQ', 'Staff', '2024-12-08'),
-      (2, 'LEGACY-2', 'Example', 'Two', NULL, NULL, NULL, 'P CL', 'Staff', '2024-01-01'),
-      (3, 'LEGACY-3', 'Example', 'Three', NULL, NULL, NULL, 'P CL', 'Staff', '2025-01-01');
+      (1, 'LEGACY-1', 'Example', 'Staff', 'Tester', 'mock-line', '2024-12-08T00:00:00', 'HQ', 'Staff', '2024-12-08', 'STAFF'),
+      (2, 'LEGACY-2', 'Example', 'Two', NULL, NULL, NULL, 'P CL', 'Staff', '2024-01-01', 'STAFF'),
+      (3, 'LEGACY-3', 'Example', 'Three', NULL, NULL, NULL, 'P CL', 'Staff', '2025-01-01', 'STAFF');
     INSERT INTO legacy_archive_Employee_Registration VALUES ('LEGACY-2','2025-01-20'), ('LEGACY-3','2025-01-19');
     INSERT INTO legacy_archive_Attendance_Log VALUES
       (1,'LEGACY-1','2026-09-20T00:00:00','2026-09-21T01:05:00','CHECK_OUT','HQ','https://drive.google.com/file/d/example/view'),
@@ -523,7 +522,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api(decisions, 'owner-token', { id: pendingProxy.adjustment_id, decision: 'APPROVED' })).status, 200);
   const correctedArchive = await (await api('legacy-attendance-history?code=LEGACY-2&month=2026-10', 'owner-token')).json();
   assert.ok(correctedArchive.events.some(row => row.workDate === '2026-09-22' && row.recordedAt === '2026-09-23T01:15:00' && row.approved_correction === 1));
-  db.exec("INSERT INTO legacy_archive_Employee_Master VALUES (4, 'LEGACY-4', 'Example', 'Four', NULL, NULL, NULL, 'C CL', 'Staff', '2025-01-01')");
+  db.exec("INSERT INTO legacy_archive_Employee_Master VALUES (4, 'LEGACY-4', 'Example', 'Four', NULL, NULL, NULL, 'C CL', 'Staff', '2025-01-01', 'STAFF')");
   const legacyWorkbook = await (await api('team-attendance-export?source=legacy&group=retail&month=2026-10', 'owner-token')).text();
   assert.deepEqual([...legacyWorkbook.matchAll(/<sheet name="([^"]+)"/g)].map(match => match[1]),
     ['พิคมี ชิดลม', 'คาโด้ ชิดลม']);
@@ -646,6 +645,27 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(payrollProfileReview[0].profile.current_address,'Example');
   assert.equal((await api('profile-review','owner-token',{id:payrollProfileReview[0].request_id,decision:'APPROVED'})).status,200);
   assert.equal((await self()).profile.last_name,'Manager');
+  db.exec(`INSERT INTO legacy_archive_Employee_Master VALUES
+    (10,'PRIVATE-OWNER','Owner','Example','Owner','owner-line',NULL,'P CL','Owner',NULL,'OWNER'),
+    (11,'PRIVATE-LEAD','Lead','Example','Lead','manager-two-line',NULL,'P CL','Manager',NULL,'MANAGER');
+    INSERT INTO legacy_roster_preview VALUES
+    ('PRIVATE-OWNER','P CL','พิคมี ชิดลม',2,'Owner','Example','Owner',1),
+    ('PRIVATE-LEAD','P CL','พิคมี ชิดลม',2,'Lead','Example','Lead',1);
+    INSERT INTO legacy_archive_Attendance_Log VALUES
+    (10,'PRIVATE-OWNER','2026-09-24T00:00:00','2026-09-24T08:00:00','CHECK_IN','P CL',NULL),
+    (11,'PRIVATE-LEAD','2026-09-24T00:00:00','2026-09-24T08:00:00','CHECK_IN','P CL',NULL),
+    (12,'LEGACY-2','2026-09-24T00:00:00','2026-09-24T08:00:00','CHECK_IN','P CL',NULL)`);
+  for (const viewer of ['manager-token', 'manager-two-token']) {
+    const roster = await (await api('staff-directory',viewer)).json();
+    assert.ok(roster.employees.every(row => row.role === 'STAFF'));
+    assert.ok(roster.legacyEmployees.some(row => row.employee_code === 'LEGACY-2'));
+    assert.ok(roster.legacyEmployees.every(row => !row.employee_code.startsWith('PRIVATE-')));
+    const daily = await (await api('team-attendance?source=legacy&date=2026-09-24',viewer)).json();
+    assert.deepEqual(daily.events.map(row => row.employee_code),['LEGACY-2']);
+    const calendar = await (await api('team-attendance-people?source=legacy&brand=pikmee&month=2026-10',viewer)).json();
+    assert.ok(calendar.people.every(row => !row.employee_code.startsWith('PRIVATE-')));
+    assert.ok(calendar.daily.every(row => !row.employee_code.startsWith('PRIVATE-')));
+  }
   const limitedSchedule = await (await api('my-schedule','office-lead-token')).json();
   assert.deepEqual(limitedSchedule.allowed,['2026-12','2026-11']);
   assert.equal((await api('my-schedule?month=2026-10','office-lead-token')).status,400);

@@ -80,7 +80,7 @@ async function readMyEmployee(request, env, operation) {
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
   if (operation === 'legacy-roster-preview') {
-    if (!await canPreviewLegacyRoster(env, employee, identity.sub)) return response({ error: 'review_access_required' }, 403);
+    if (employee.role !== "OWNER" || !await canPreviewLegacyRoster(env, employee, identity.sub)) return response({ error: 'review_access_required' }, 403);
     return response({ employees: await readLegacyRoster(env.HR_DB) });
   }
   if (operation === 'attendance-history') return attendanceHistory(request, env.HR_DB, employee);
@@ -215,6 +215,12 @@ function managementScope(employee) {
 }
 
 const branchPayroll = expression => "CASE WHEN " + expression + " IN ('HQ','OFFICE','TEST-OFFICE') THEN 'office' ELSE 'retail' END";
+
+const legacyStaffOnly = alias => `upper(trim(${alias}.role))='STAFF' AND NOT EXISTS (
+  SELECT 1 FROM employees private_account
+  WHERE private_account.line_user_id=${alias}.line_uid AND private_account.role IN ('OWNER','MANAGER'))`;
+const legacyOrdinaryEmployee = expression => `EXISTS (SELECT 1 FROM legacy_archive_Employee_Master m
+  WHERE m.employee_code=${expression} AND ${legacyStaffOnly('m')})`;
 
 async function canReadLegacyTeam(env, reviewer, subject) {
   if (!canManageTestStaff(env, reviewer)) return false;
@@ -730,9 +736,12 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
       ? response({ requests: [], targets: [], canReview, available: false })
       : response({ error: 'adjustments_unavailable' }, 503);
   }
-  const canUseLegacy = canReview && (!owner || await canPreviewLegacyRoster(env, viewer, subject));
+  const canUseLegacy = canReview && await canReadLegacyTeam(env, viewer, subject);
+  const staffTarget = owner || self ? '' : ` AND (
+    (r.source='staging' AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code=r.employee_code AND e.role='STAFF'))
+    ${canUseLegacy ? "OR (r.source='legacy' AND " + legacyOrdinaryEmployee('r.employee_code') + ')' : ''})`;
   const scope = `(${self ? "r.source='staging' AND r.employee_code=?" :
-    "r.requested_by=? OR (? IN ('all',r.payroll_group) AND (r.source='staging' OR ?=1))"})`;
+    "(r.requested_by=? OR (? IN ('all',r.payroll_group) AND (r.source='staging' OR ?=1)))" + staffTarget})`;
   const scopeArgs = self ? [viewer.employee_code] : [viewer.employee_code, managementScope(viewer), Number(canUseLegacy)];
   if (operation === 'attendance-adjustment-list') {
     const { results: requests } = await db.prepare(
@@ -758,13 +767,15 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
         const { results: legacy } = await db.prepare(
           `SELECT 'legacy' AS source, employee_code, nickname, first_name, last_name, branch_name
            FROM legacy_roster_preview
-           WHERE ? IN ('all', ${legacyAdjustmentGroup})
+           WHERE ? IN ('all', ${legacyAdjustmentGroup}) ${owner ? '' : 'AND ' + legacyOrdinaryEmployee('legacy_roster_preview.employee_code')}
            ORDER BY branch_order, employee_code`
         ).bind(managementScope(viewer)).all();
         targets.push(...legacy);
       }
     }
-    return response({ requests: requests.map(row => ({ ...row, canReview: canReview && row.employee_code !== viewer.employee_code &&
+    return response({ requests: requests.map(row => ({ ...row,
+      requested_by: owner || row.requested_by === viewer.employee_code ? row.requested_by : undefined,
+      reviewed_by: owner ? row.reviewed_by : undefined, canReview: canReview && row.employee_code !== viewer.employee_code &&
       (row.source !== 'legacy' || canUseLegacy) && (owner || (row.payroll_group === viewer.payroll_group && row.requested_by !== viewer.employee_code)) })),
     targets, canReview, available: true });
   }
@@ -777,7 +788,7 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
     const row = await db.prepare(
       `SELECT r.* FROM attendance_adjustments r WHERE r.adjustment_id=? AND r.decision='PENDING'
        AND r.employee_code<>? AND (?='all' OR (r.payroll_group=? AND r.requested_by<>?))
-       AND (r.source='staging' OR ?=1)`
+       AND (r.source='staging' OR ?=1) ${staffTarget}`
     ).bind(data.id, viewer.employee_code, managementScope(viewer), viewer.payroll_group, viewer.employee_code, Number(canUseLegacy)).first();
     if (!row) return response({ error: 'adjustment_conflict' }, 409);
     if (row.source === 'legacy') {
@@ -814,7 +825,7 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
   if (source === 'legacy' && !canUseLegacy) return response({ error: 'review_access_required' }, 403);
   const target = await db.prepare(source === 'legacy'
     ? `SELECT branch_code AS branch_id, ${legacyAdjustmentGroup} AS payroll_group FROM legacy_roster_preview
-       WHERE employee_code=? AND (? IN ('all', ${legacyAdjustmentGroup}))`
+       WHERE employee_code=? AND (? IN ('all', ${legacyAdjustmentGroup})) ${owner ? '' : 'AND ' + legacyOrdinaryEmployee('legacy_roster_preview.employee_code')}`
     : `SELECT home_branch_id AS branch_id, payroll_group FROM employees
        WHERE employee_code=? AND role='STAFF' AND active=1 AND employee_code GLOB 'TEST-*'
        AND home_branch_id GLOB 'TEST-*' AND ? IN ('all',payroll_group)`
@@ -835,10 +846,11 @@ function adjustmentTime(value) {
   return new Date(value + ':00+07:00').toISOString();
 }
 
-async function readLegacyRoster(db) {
+async function readLegacyRoster(db, staffOnly = false) {
+  const filter = staffOnly ? 'WHERE ' + legacyOrdinaryEmployee('legacy_roster_preview.employee_code') + ' ' : '';
   const { results } = await db.prepare(
     'SELECT employee_code, branch_code AS home_branch_id, branch_name, first_name, last_name, nickname, active ' +
-    'FROM legacy_roster_preview ORDER BY branch_order, branch_code, active DESC, employee_code'
+    'FROM legacy_roster_preview ' + filter + 'ORDER BY branch_order, branch_code, active DESC, employee_code'
   ).all();
   return results;
 }
@@ -1067,17 +1079,17 @@ async function staffDirectory(env, reviewer, subject) {
     'a.first_name, a.last_name, a.nickname FROM employees e JOIN branches b ON b.branch_id = e.home_branch_id ' +
     "LEFT JOIN employee_applications a ON e.employee_code = 'TEST-APP-' || a.application_id " +
     "WHERE e.employee_code GLOB 'TEST-*' AND e.home_branch_id GLOB 'TEST-*' " +
-    "AND ? IN ('all',e.payroll_group) " +
+    "AND (?='all' OR (e.payroll_group=? AND e.role='STAFF')) " +
     'ORDER BY (SELECT COALESCE(MIN(o.display_order), 2147483647) FROM registration_options o WHERE o.branch_id = b.branch_id), ' +
     'b.branch_id, e.active DESC, a.first_name, e.employee_code'
-  ).bind(managementScope(reviewer)).all();
+  ).bind(managementScope(reviewer), reviewer.payroll_group).all();
   const { results: branches } = await env.HR_DB.prepare(
     'SELECT branch_id, MIN(label) AS name FROM registration_options WHERE active = 1 ' +
     "AND branch_id GLOB 'TEST-*' AND ? IN ('all', CASE WHEN branch_id='TEST-OFFICE' THEN 'office' ELSE 'retail' END) " +
     'GROUP BY branch_id ORDER BY MIN(display_order), branch_id'
   ).bind(managementScope(reviewer)).all();
   const legacyEmployees = await canReadLegacyTeam(env, reviewer, subject)
-    ? (await readLegacyRoster(env.HR_DB)).filter(person => reviewer.role === 'OWNER' ||
+    ? (await readLegacyRoster(env.HR_DB, reviewer.role !== "OWNER")).filter(person => reviewer.role === 'OWNER' ||
       (staffBranchKey(person.home_branch_id) === 'OFFICE' ? 'office' : 'retail') === reviewer.payroll_group) : [];
   const available = await staffChangesAvailable(env.HR_DB);
   const today = bangkokWorkDate(new Date());
@@ -1205,7 +1217,7 @@ async function changeStaffAccess(request, env, reviewer) {
 
 const teamAttendanceScope = "e.employee_code GLOB 'TEST-*' AND t.branch_id GLOB 'TEST-*' " +
   `AND (?='all' OR (e.payroll_group=? AND ${branchPayroll('t.branch_id')}=?
-    AND (t.action<>'LEAVE' OR e.role='STAFF')))`;
+    AND e.role='STAFF'))`;
 
 const teamAttendanceRows = tables => `WITH RECURSIVE
   dates(work_date) AS (
@@ -1302,6 +1314,7 @@ async function teamAttendance(request, env, reviewer, subject) {
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date >= ? AND a.date < date(?, '+1 day') AND (? = '' OR a.employee_code = ?)
        AND ? IN ('all', ${branchPayroll('e.home_branch_id')}) AND ? IN ('all', ${branchPayroll('a.branch_id')})
+       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
        ${brand ? 'AND e.home_branch_id ' + brand.legacy : ''}
        ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.datetime, a._source_row`
     ).bind(workDate, workDate, employee, employee, managementScope(reviewer), managementScope(reviewer)).all();
@@ -1369,6 +1382,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
        FROM legacy_archive_Employee_Master e
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=e.home_branch_id
        WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
+       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
        ORDER BY COALESCE((SELECT min(r.register_datetime) FROM legacy_archive_Employee_Registration r
          WHERE r.employee_code=e.employee_code AND r.register_datetime IS NOT NULL), e.created_at, '9999'),
          e._source_row, e.employee_code`
@@ -1406,6 +1420,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
        FROM ${tables.legacy} a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
          AND (? = '' OR a.employee_code = ?) AND a.date >= ? AND a.date < date(?, '+1 day')
+       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
        GROUP BY a.employee_code, substr(a.date,1,10)`
     ).bind(branch, branch, employee, employee, startDate, endDate).all());
   } else {
@@ -1649,8 +1664,8 @@ async function reviewCheckout(request, env, viewer, list) {
       "FROM checkout_requests r JOIN employees e ON e.employee_code = r.employee_code " +
       "JOIN attendance_events a ON a.event_id = r.check_in_id JOIN branches b ON b.branch_id = a.branch_id " +
       "LEFT JOIN employee_applications p ON e.employee_code = 'TEST-APP-' || p.application_id " +
-      "WHERE ? IN ('all',e.payroll_group) ORDER BY r.requested_at DESC LIMIT 100"
-    ).bind(managementScope(viewer)).all();
+      "WHERE (?='all' OR (e.payroll_group=? AND e.role='STAFF')) ORDER BY r.requested_at DESC LIMIT 100"
+    ).bind(managementScope(viewer),viewer.payroll_group).all();
     return response({ requests: results });
   }
   const data = await request.json().catch(() => null);
@@ -1659,10 +1674,10 @@ async function reviewCheckout(request, env, viewer, list) {
   }
   const result = await db.prepare(
     "UPDATE checkout_requests SET decision = ?, reviewed_by = ?, reviewed_at = ? WHERE check_in_id = ? AND decision = 'PENDING' " +
-    "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = checkout_requests.employee_code AND ? IN ('all',e.payroll_group)) " +
+    "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = checkout_requests.employee_code AND (?='all' OR (e.payroll_group=? AND e.role='STAFF'))) " +
     "AND (? = 'REJECTED' OR check_in_id = (SELECT event_id FROM attendance_events WHERE employee_code = checkout_requests.employee_code " +
     "ORDER BY recorded_at DESC, rowid DESC LIMIT 1))"
-  ).bind(data.decision, viewer.employee_code, new Date().toISOString(), data.id, managementScope(viewer), data.decision).run();
+  ).bind(data.decision, viewer.employee_code, new Date().toISOString(), data.id, managementScope(viewer), viewer.payroll_group, data.decision).run();
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
@@ -1875,7 +1890,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   return confirmAttendance(event, nearest?.name);
 }
 
-function liffPage(env) {
+function liffPage(env, profilePreview = false) {
   if (env.HR_ENVIRONMENT !== 'staging' || !/^\d+-[A-Za-z0-9]+$/.test(env.HR_LIFF_ID ?? '')) {
     return new Response(null, { status: 404 });
   }
@@ -1906,6 +1921,22 @@ function liffPage(env) {
   h2 { font-size: 1.25rem; }
   .hero p { margin-top: 8px; }
   .card { min-width: 0; background: #fff; border: 1px solid #dae7d4; border-radius: 22px; padding: clamp(14px, 3vw, 24px); margin-top: 14px; box-shadow: 0 10px 25px #273d2410; }
+  main > .card, #my-profile > .card { border-color: #e4e8d9; box-shadow: 0 10px 30px #37564412; }
+  main > .card > h2, #my-profile > .card > h2 { margin-bottom: .6rem; color: #234636; }
+  main > .card:nth-of-type(3n+1), #my-profile > .card:nth-child(3n+1) { border-top: 3px solid #bcd6ab; }
+  main > .card:nth-of-type(3n+2), #my-profile > .card:nth-child(3n+2) { border-top: 3px solid #f0c48c; }
+  main > .card:nth-of-type(3n), #my-profile > .card:nth-child(3n) { border-top: 3px solid #e8c8ce; }
+  .menu-tile, .clock-actions button { transition: transform .18s ease, box-shadow .18s ease; }
+  @media (hover: hover) { .menu-tile:hover, .clock-actions button:hover { transform: translateY(-2px); box-shadow: 0 5px 12px #3756441c; } }
+  @media (prefers-reduced-motion: reduce) { .menu-tile, .clock-actions button { transition: none; transform: none; } }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid #577451; outline-offset: 2px; }
+  .profile-intro { background: linear-gradient(120deg, #edf6df, #fff3dc 78%); }
+  .profile-intro .fruit { width: clamp(50px, 12vw, 84px); font-size: clamp(1.6rem, 4vw, 2.55rem); }
+  .profile-intro h2 { margin: 0; }
+  .profile-topline { display:flex; justify-content:space-between; align-items:center; gap:.85rem; margin-bottom:.8rem; }
+  #profile-back, #profile-edit { width:auto; margin:.5rem .35rem .5rem 0; }
+  .profile-metric { display:inline-block; background:#fff1d8; border-radius:12px;
+    color:#5a3d2b; padding:.5rem .8rem; margin-bottom:.5rem; font-weight:700; }
   .hint { color: #516450; margin: 4px 0 14px; }
   button, input { min-height: 48px; font: inherit; border-radius: 14px; }
   button { width: 100%; border: 1px solid transparent; padding: 10px 14px; background: #2c623b; color: white; font-weight: 700; cursor: pointer; }
@@ -2094,7 +2125,7 @@ function liffPage(env) {
       <button type="submit">ส่งให้หัวหน้าตรวจ</button>
     </form>
     <nav id="manager-personal-links" class="actions" aria-label="เมนูส่วนตัว" hidden>
-      <button type="button" id="manager-history">ประวัติของฉัน</button>
+      <button type="button" id="manager-history">ข้อมูลของฉัน</button>
       <button type="button" id="manager-admin" hidden>HR Admin Center</button>
     </nav>
   </section>
@@ -2178,9 +2209,11 @@ function liffPage(env) {
     </details>
   </section>
   <div id="my-profile" hidden>
-  <section class="card">
-    <h2>ประวัติของฉัน</h2>
-    <button id="profile-back" type="button">กลับหน้าลงเวลา</button>
+  <section class="card profile-intro">
+    <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2>
+      ${profilePreview ? '<p class="hint">ตัวอย่างหน้าพนักงาน · ข้อมูลสมมติทั้งหมด</p>' : ''}
+    </div><span class="fruit" aria-hidden="true">🍓</span></div>
+    <button id="profile-back" class="checkout" type="button">กลับหน้าลงเวลา</button>
     <div id="profile-summary"></div>
     <button id="profile-edit" type="button" hidden>ขอแก้ไขข้อมูล</button>
     <form id="profile-form" hidden>
@@ -2204,11 +2237,11 @@ function liffPage(env) {
     <p id="profile-status" role="status"></p>
   </section>
   <section class="card">
-    <h2>การมาสายปีนี้</h2>
+    <h2>⏱️ การมาสายปีนี้</h2>
     <div id="lateness-summary"></div>
   </section>
   <section class="card" id="attendance-history">
-    <h2>ประวัติลงเวลาตามรอบ</h2>
+    <h2>🕒 ประวัติลงเวลาตามรอบ</h2>
     <form id="history-form">
       <label>เลือกวันที่ในรอบที่ต้องการดู <input type="date" name="date"><output></output></label>
       <button type="submit">ดูรายการ</button>
@@ -2217,7 +2250,7 @@ function liffPage(env) {
     <ul id="history-events"></ul>
   </section>
   <section class="card" id="my-schedule">
-    <h2>ตารางงานของฉัน</h2>
+    <h2>🗓️ ตารางงานของฉัน</h2>
     <form id="my-schedule-form">
       <label>รอบตารางงาน <select name="month"><option value="">รอบปัจจุบัน</option></select></label>
       <button type="submit">ดูรอบนี้</button>
@@ -2228,7 +2261,7 @@ function liffPage(env) {
     <p id="my-schedule-day" aria-live="polite"></p>
   </section>
   <section class="card" id="my-leave">
-    <h2>การลาและสิทธิ์คงเหลือ</h2>
+    <h2>🌿 การลาและสิทธิ์คงเหลือ</h2>
     <p id="leave-balances"></p>
     <form id="leave-form">
       <div class="field-grid">
@@ -2634,7 +2667,10 @@ const managerPages = [
   ]],
 ];
 const ownerPages = [
-  ['ข้อมูลพนักงาน', [['อนุมัติแก้ไขข้อมูล', 'profile-review', 'ตรวจคำขอแก้ข้อมูลส่วนตัว']]],
+  ['ข้อมูลพนักงาน', [
+    ['ตัวอย่างข้อมูลของฉัน', 'profile-preview', 'ดูหน้าพนักงานด้วยข้อมูลสมมติ'],
+    ['อนุมัติแก้ไขข้อมูล', 'profile-review', 'ตรวจคำขอแก้ข้อมูลส่วนตัว'],
+  ]],
   ['เงินเดือน', [
     ['รอบและสลิปเงินเดือน', '', 'ตรวจ ล็อก และเผยแพร่สลิปตามรอบ'],
   ]],
@@ -2644,7 +2680,46 @@ const myScheduleForm = document.getElementById('my-schedule-form');
 const leaveForm = document.getElementById('leave-form');
 const leaveTypes = { SICK: 'ลาป่วย', VACATION: 'ลาพักร้อน', OTHER: 'อื่น ๆ' };
 const leaveStates = { PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว', CANCELLED: 'ยกเลิกแล้ว' };
+const profilePreviewMode = ${profilePreview ? 'true' : 'false'};
+const previewPeriod = {startDate:'2026-11-21',endDate:'2026-12-20'};
+function previewProfileData(path) {
+  if (path === 'my-profile') return {
+    available:true, employeeCode:'DEMO-01', profile:{
+      first_name:'พิมพ์ใจ',last_name:'สดใส',nickname:'ส้ม',birth_date:'1998-08-15',identity_type:'national_id',
+      identity_number:'0000000000000',bank_name:'ธนาคารตัวอย่าง',bank_account_no:'000-0-00000-0',
+      registered_address:'บ้านเลขที่ 99 ถนนตัวอย่าง กรุงเทพมหานคร',current_address:'บ้านเลขที่ 99 ถนนตัวอย่าง กรุงเทพมหานคร',same_address:true,
+    },
+    lateness:{start:'2026-01-01',end:'2026-12-09',count:1,withoutSchedule:0,history:[
+      {date:'2026-12-08',minutes:4,scheduled:'2026-12-08T02:00:00Z',checkIn:'2026-12-08T02:04:00Z'},
+    ]},
+  };
+  if (path === 'leave') return {year:2026, balances:[
+    {leave_type:'SICK',granted_days:30,remaining_days:29}, {leave_type:'VACATION',granted_days:8,remaining_days:6},
+    {leave_type:'OTHER',granted_days:3,remaining_days:3},
+  ],requests:[{request_id:'DEMO-LEAVE',leave_type:'VACATION',start_date:'2026-12-12',end_date:'2026-12-12',status:'APPROVED',charged_days:1}]};
+  throw new Error('preview_only');
+}
+function profileRead(path) {
+  if (!profilePreviewMode) return fetch('/api/staging/' + path, {headers:requestHeaders()});
+  if (path.startsWith('my-schedule')) {
+    const previous = path.endsWith('2026-11');
+    const period = previous ? {startDate:'2026-10-21',endDate:'2026-11-20'} : previewPeriod;
+    const count = Math.round((Date.parse(period.endDate) - Date.parse(period.startDate)) / 86400000) + 1;
+    const days = Array.from({length:count},(_,i) => {
+      const workDate = new Date(Date.parse(period.startDate) + i * 86400000).toISOString().slice(0,10);
+      return i % 7 === 5 ? {workDate,kind:'off'} : {workDate,kind:'published',shifts:[{
+        startsAt:workDate + 'T02:00:00Z',endsAt:workDate + 'T11:00:00Z',breakMinutes:60,branch:'พิคมี ชิดลม',
+      }]};
+    });
+    return Response.json({month:previous ? '2026-11' : '2026-12',period,days,source:'published',allowed:['2026-12','2026-11']});
+  }
+  return Response.json({period:previewPeriod,leaves:[],events:[
+    {action:'CHECK_OUT',work_date:'2026-12-08',recorded_at:'2026-12-08T11:00:00Z',branch_name:'พิคมี ชิดลม'},
+    {action:'CHECK_IN',work_date:'2026-12-08',recorded_at:'2026-12-08T02:04:00Z',branch_name:'พิคมี ชิดลม'},
+  ]});
+}
 async function leaveApi(path, data) {
+  if (profilePreviewMode) return data ? {status:'PENDING'} : previewProfileData(path);
   const result = await fetch('/api/staging/' + path, { headers: requestHeaders(),
     ...(data ? { method: 'POST', body: JSON.stringify(data) } : {}) });
   const value = await result.json();
@@ -2701,6 +2776,7 @@ async function loadSelfProfile() {
       data.recent?.status === 'REJECTED' ? 'คำขอล่าสุดไม่ได้รับอนุมัติ' : '';
     const report = data.lateness;
     const heading = document.createElement('p');
+    heading.className = 'profile-metric';
     heading.textContent = formatThaiDate(report.start) + ' ถึง ' + formatThaiDate(report.end) + ' · มาสาย ' + report.count + ' ครั้ง';
     lateness.append(heading);
     if (report.withoutSchedule) {
@@ -2732,7 +2808,10 @@ profileForm.addEventListener('submit', async event => {
   button.disabled = true;
   try {
     await leaveApi('my-profile', {profile});
-    await loadSelfProfile();
+    if (profilePreviewMode) {
+      profileForm.hidden = true;
+      status.textContent = 'ตัวอย่าง: ส่งคำขอให้เจ้าของอนุมัติแล้ว';
+    } else await loadSelfProfile();
   } catch {
     status.textContent = 'ส่งคำขอไม่ได้ กรุณาตรวจข้อมูลเอกสารและบัญชีธนาคาร';
   } finally {
@@ -2864,7 +2943,7 @@ async function loadLeave(isReview) {
       card.append(isReview ? leaveReviewDetails(row, data.year) : info);
       const controls = isReview ? [['อนุมัติ', 'APPROVED'], ['ปฏิเสธ', 'REJECTED']] :
         ['PENDING', 'APPROVED'].includes(row.status) ? [['ยกเลิกคำขอ', 'CANCELLED']] : [];
-      for (const [label, decision] of controls) {
+      for (const [label, decision] of profilePreviewMode ? [] : controls) {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = label;
@@ -2913,6 +2992,10 @@ async function loadLeave(isReview) {
 }
 leaveForm.addEventListener('submit', async event => {
   event.preventDefault();
+  if (profilePreviewMode) {
+    document.getElementById('leave-status').textContent = 'ตัวอย่าง: ส่งคำขอลาแล้ว';
+    return;
+  }
   const status = document.getElementById('leave-status');
   const button = leaveForm.querySelector('button');
   button.disabled = true;
@@ -3298,8 +3381,7 @@ async function loadMySchedule() {
   status.textContent = 'กำลังโหลดตารางงาน…';
   try {
     const selected = myScheduleForm.elements.month.value;
-    const result = await fetch('/api/staging/my-schedule' + (selected ? '?month=' + encodeURIComponent(selected) : ''),
-      {headers: requestHeaders()});
+    const result = await profileRead('my-schedule' + (selected ? '?month=' + encodeURIComponent(selected) : ''));
     if (!result.ok) throw new Error();
     const { month, period, days, source, allowed } = await result.json();
     const picker = myScheduleForm.elements.month;
@@ -3602,8 +3684,7 @@ async function loadAttendanceHistory() {
   list.replaceChildren();
   try {
     const selected = historyForm.elements.date.value;
-    const result = await fetch('/api/staging/attendance-history' +
-      (selected ? '?date=' + encodeURIComponent(selected) : ''), { headers: requestHeaders() });
+    const result = await profileRead('attendance-history' + (selected ? '?date=' + encodeURIComponent(selected) : ''));
     if (!result.ok) throw new Error();
     const { period, events, leaves } = await result.json();
     const count = events.length + leaves.length;
@@ -3721,6 +3802,10 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
       button.append(description);
     }
     button.onclick = async () => {
+      if (panel === 'profile-preview') {
+        window.location.assign('/preview/profile');
+        return;
+      }
       const target = panel ? document.getElementById(panel) : detail;
       if (!panel) {
         document.getElementById('hr-detail-title').textContent = name;
@@ -4813,7 +4898,13 @@ async function checkAccount(startLogin = false) {
   }
 }
 button.addEventListener('click', () => checkAccount(true));
-if (typeof liff !== 'undefined') void checkAccount();
+if (profilePreviewMode) {
+  document.getElementById('account-status').hidden = true;
+  document.getElementById('welcome').hidden = true;
+  document.getElementById('profile-back').hidden = true;
+  document.getElementById('my-profile').hidden = false;
+  void Promise.all([loadSelfProfile(),loadLeave(false),loadMySchedule(),loadAttendanceHistory()]);
+} else if (typeof liff !== 'undefined') void checkAccount();
 </script>
 </body>
 </html>`, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
@@ -4822,6 +4913,7 @@ if (typeof liff !== 'undefined') void checkAccount();
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (request.method === 'GET' && path === '/preview/profile') return liffPage(env, true);
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
     const operation = env.HR_ENVIRONMENT === 'staging' ? new Map([
       ['POST /api/staging/pair', 'pair'],
