@@ -90,6 +90,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
+  if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
   if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
@@ -469,10 +470,34 @@ async function legacyEmployeeRecord(request, env, viewer, subject) {
       status AS สถานะ FROM legacy_archive_Attendance_Log WHERE employee_code = ?
       ORDER BY datetime DESC, _source_row DESC LIMIT 50`],
   ];
-  const sections = await Promise.all(queries.map(async ([title, query]) => ({
+  const sectionsPromise = Promise.all(queries.map(async ([title, query]) => ({
     title, rows: (await db.prepare(query).bind(code).all()).results,
   })));
-  return response({ sections });
+  const latestPhoto = db.prepare(
+    `SELECT a.datetime AS recordedAt, a.check_type AS action, COALESCE(b.branch_name, a.branch_id) AS branch,
+            a.photo_url AS url FROM legacy_archive_Attendance_Log a
+     LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
+     WHERE a.employee_code = ? AND a.photo_url IS NOT NULL AND trim(a.photo_url) <> ''
+     ORDER BY a.datetime DESC, a._source_row DESC LIMIT 1`
+  ).bind(code).first();
+  const [sections, photo] = await Promise.all([sectionsPromise, latestPhoto]);
+  const validPhoto = photo && /^https:\/\/drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/view(?:\?[^\s#]*)?$/.test(photo.url);
+  return response({ sections, latestPhoto: validPhoto ? photo : null });
+}
+
+async function staffAttendancePhoto(request, env, viewer) {
+  if (viewer.role !== 'OWNER' || !canManageTestStaff(env, viewer)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const code = new URL(request.url).searchParams.get('code');
+  if (!code?.startsWith('TEST-') || code.length > 100) return response({ error: 'invalid_employee_code' }, 400);
+  const photo = await env.HR_DB.prepare(
+    `SELECT a.recorded_at AS recordedAt, a.action, b.name AS branch, a.selfie_jpeg_base64 AS jpeg
+     FROM attendance_events a JOIN branches b ON b.branch_id = a.branch_id
+     WHERE a.employee_code = ? AND a.branch_id GLOB 'TEST-*' AND a.selfie_jpeg_base64 IS NOT NULL
+     ORDER BY a.recorded_at DESC, a.rowid DESC LIMIT 1`
+  ).bind(code).first();
+  return response({ latestPhoto: photo ?? null });
 }
 
 async function staffDirectory(env, reviewer, subject) {
@@ -907,9 +932,14 @@ function liffPage(env) {
   .staff-filters input, .staff-filters select { width: 100%; }
   #staff-search-filter { grid-column: 1 / -1; }
   #staff-list { list-style: none; padding: 0; }
-  #staff-list > li { margin: .55rem 0; border: 1px solid #e5e6de; border-radius: 14px; }
+  #staff-list > li { margin: .55rem 0; border: 1px solid #e5e6de; border-inline-start: 4px solid #9bbdad; border-radius: 14px; overflow: hidden; }
+  #staff-list > li[data-brand="pikmee"] { border-inline-start-color: #e5a533; }
+  #staff-list > li[data-brand="cado"] { border-inline-start-color: #6d9b67; }
   #staff-list summary { min-height: 44px; padding: .65rem .8rem; cursor: pointer; }
   #staff-list summary small { display: block; margin: .2rem 0 0 1rem; color: #4f6657; }
+  #staff-list > li > details[open] > summary { background: #f1f7ef; }
+  .staff-state { display: inline-block; margin-inline-start: .45rem; padding: .1rem .5rem; border-radius: 999px; background: #e2f1de; color: #24532c; }
+  .staff-state[data-inactive] { background: #f0eeea; color: #514b40; }
   .staff-profile { padding: 0 .8rem .8rem; }
   #staff-list dl { margin: .45rem 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .6rem; }
   #staff-list dt { font-size: .8rem; color: #4f6657; }
@@ -917,6 +947,9 @@ function liffPage(env) {
   .staff-archive > details { margin: .45rem 0; border: 1px solid #e5e6de; border-radius: 10px; }
   .staff-archive > details > dl, .staff-archive > details > p { margin: 0 .8rem; padding: .55rem 0; }
   .staff-archive > details > dl + dl { border-top: 1px solid #e5e6de; }
+  .attendance-photo-card { margin: .75rem 0; padding: .85rem; border: 1px solid #e8dfcb; border-radius: 12px; background: #fcf8ed; }
+  .attendance-photo-card h3, .attendance-photo-card p { margin: 0 0 .45rem; }
+  .attendance-photo-card img { display: block; width: min(100%, 320px); height: auto; margin-top: .6rem; border-radius: 10px; }
   #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
   #capture::backdrop { background: #15281bc0; }
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
@@ -2056,6 +2089,43 @@ function staffFields(entries) {
   return fields;
 }
 
+function attendancePhotoCard(photo) {
+  const card = document.createElement('section');
+  card.className = 'attendance-photo-card';
+  const heading = document.createElement('h3');
+  heading.textContent = '📷 รูปลงเวลาล่าสุด';
+  const meta = document.createElement('p');
+  card.append(heading, meta);
+  if (!photo) {
+    meta.textContent = 'ยังไม่มีรูปลงเวลาสำหรับพนักงานคนนี้';
+    return card;
+  }
+  const action = String(photo.action ?? '').toUpperCase().replaceAll('_', '');
+  const label = { CHECKIN: 'เช็กอิน', CHECKOUT: 'เช็กเอาต์', IN: 'เช็กอิน', OUT: 'เช็กเอาต์' }[action];
+  const time = photo.jpeg ? formatThaiTime(photo.recordedAt) : archiveFieldValue('วันเวลา', photo.recordedAt);
+  meta.textContent = [label || photo.action, time, photo.branch].filter(Boolean).join(' · ');
+  if (photo.url) {
+    const link = document.createElement('a');
+    link.href = photo.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.textContent = 'เปิดรูปต้นฉบับใน Google Drive';
+    card.append(link);
+  } else if (photo.jpeg) {
+    const img = document.createElement('img');
+    img.alt = 'รูปที่แนบกับรายการ' + (label || 'ลงเวลา') + 'ล่าสุด';
+    img.src = 'data:image/jpeg;base64,' + photo.jpeg;
+    img.addEventListener('error', () => {
+      img.remove();
+      const message = document.createElement('p');
+      message.textContent = 'มีไฟล์แนบ แต่เปิดรูปนี้ไม่ได้';
+      card.append(message);
+    }, { once: true });
+    card.append(img);
+  }
+  return card;
+}
+
 function renderStaffList() {
   const legacy = staffSource.value === 'legacy';
   const dataset = legacy ? legacyStaff : staff;
@@ -2070,6 +2140,9 @@ function renderStaffList() {
     dataset.length ? 'ไม่พบพนักงานตามตัวกรอง' : 'ไม่มีพนักงานในรายการ';
   staffList.replaceChildren(...visible.map(person => {
     const row = document.createElement('li');
+    const branch = (person.branch_name ?? '').toUpperCase();
+    if (branch.startsWith('PIKMEE')) row.dataset.brand = 'pikmee';
+    if (branch.startsWith('CADO')) row.dataset.brand = 'cado';
     const name = [person.first_name, person.last_name].filter(Boolean).join(' ');
     const profile = document.createElement('details');
     const summary = document.createElement('summary');
@@ -2077,7 +2150,12 @@ function renderStaffList() {
       ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
     const activeLabel = legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
     const meta = document.createElement('small');
-    meta.textContent = [person.employee_code, person.branch_name, activeLabel].filter(Boolean).join(' · ');
+    meta.textContent = [person.employee_code, person.branch_name].filter(Boolean).join(' · ');
+    const state = document.createElement('span');
+    state.className = 'staff-state';
+    state.textContent = activeLabel;
+    if (!person.active) state.dataset.inactive = '';
+    meta.append(state);
     summary.append(meta);
     const body = document.createElement('div');
     body.className = 'staff-profile';
@@ -2099,8 +2177,8 @@ function renderStaffList() {
           const result = await fetch('/api/staging/legacy-employee-record?code=' + encodeURIComponent(person.employee_code),
             { headers: requestHeaders() });
           if (!result.ok) throw new Error();
-          const { sections } = await result.json();
-          archive.replaceChildren(...sections.map(({ title, rows }) => {
+          const { sections, latestPhoto } = await result.json();
+          archive.replaceChildren(attendancePhotoCard(latestPhoto), ...sections.map(({ title, rows }) => {
             const group = document.createElement('details');
             const label = document.createElement('summary');
             label.textContent = title + (rows.length ? ' (' + rows.length + ')' : '');
@@ -2129,6 +2207,24 @@ function renderStaffList() {
       body.append(status, button, archive);
     }
     row.append(profile);
+    if (!legacy && canChangeStaffAccess) {
+      profile.addEventListener('toggle', async () => {
+        if (!profile.open) return;
+        const status = document.createElement('p');
+        status.setAttribute('role', 'status');
+        status.textContent = 'กำลังโหลดรูปลงเวลา…';
+        body.prepend(status);
+        try {
+          const result = await fetch('/api/staging/staff-attendance-photo?code=' + encodeURIComponent(person.employee_code),
+            { headers: requestHeaders() });
+          if (!result.ok) throw new Error();
+          const { latestPhoto } = await result.json();
+          status.replaceWith(attendancePhotoCard(latestPhoto));
+        } catch {
+          status.textContent = 'โหลดรูปลงเวลาไม่ได้ กรุณาเปิดรายชื่อใหม่';
+        }
+      }, { once: true });
+    }
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF') {
       const button = document.createElement('button');
       button.type = 'button';
@@ -2578,6 +2674,7 @@ export default {
       ['GET /api/staging/application-document', 'application-document'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
       ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],
+      ['GET /api/staging/staff-attendance-photo', 'staff-attendance-photo'],
       ['POST /api/staging/staff-access', 'staff-access'],
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
       ['GET /api/staging/attendance-history', 'attendance-history'],

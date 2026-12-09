@@ -390,6 +390,17 @@ test('staging attendance persists exactly one event per action and recovers retr
     [['LEGACY-1', 'สำนักงานใหญ่', 1]]);
   assert.ok(!ownerWithLegacy.employees.some(row => row.employee_code === 'LEGACY-1'));
   assert.equal((await api(archivedRecord, 'owner-token')).status, 404);
+  const photoPath = 'staff-attendance-photo?code=TEST-001';
+  assert.equal((await api(photoPath, 'manager-token')).status, 403);
+  assert.equal((await api(photoPath, 'test-token')).status, 403);
+  assert.equal((await api('staff-attendance-photo?code=LEGACY-1', 'owner-token')).status, 400);
+  const photoResult = await api(photoPath, 'owner-token');
+  assert.equal(photoResult.headers.get('Cache-Control'), 'no-store');
+  const { latestPhoto } = await photoResult.json();
+  assert.equal(latestPhoto.recordedAt, event.recorded_at);
+  assert.equal(latestPhoto.action, 'CHECK_IN');
+  assert.equal(latestPhoto.jpeg, '/9j/2Q==');
+  assert.deepEqual(await (await api('staff-attendance-photo?code=TEST-MISSING', 'owner-token')).json(), { latestPhoto: null });
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
