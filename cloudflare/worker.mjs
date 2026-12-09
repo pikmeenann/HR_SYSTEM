@@ -2322,6 +2322,7 @@ async function checkAccount(startLogin = false) {
     }
     else if (result.status === 401) {
       renew.hidden = liff.isInClient();
+      button.hidden = true;
       status.textContent = renew.hidden
         ? 'LINE ไม่ยืนยันเซสชันนี้ กรุณาปิดหน้าแล้วเปิดจากลิงก์ทดสอบอีกครั้ง'
         : 'LINE ไม่ยืนยันเซสชันนี้ กดเข้าสู่ระบบ LINE ใหม่เพื่อเริ่มเซสชันใหม่';
