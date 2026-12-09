@@ -96,7 +96,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
   }
-  if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee);
+  if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub);
   if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee);
   if (operation === 'review-list' || operation === 'review-checkout') {
     return reviewCheckout(request, env, employee, operation === 'review-list');
@@ -840,7 +840,75 @@ async function reviewCheckout(request, env, viewer, list) {
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
-async function recordTestAttendance(request, db, employee) {
+const attendanceMessages = {
+  CHECK_IN: [
+    'สวัสดี ☀️ ดีใจที่ได้ทำงานด้วยกันอีกวันนะ',
+    'ขอบคุณที่มาช่วยกันวันนี้ ขอให้เริ่มงานอย่างสบายใจนะ 🌿',
+    'วันนี้ค่อย ๆ ทำทีละอย่างนะ ถ้ามีอะไรติดขัด เราช่วยกันได้ 💚',
+    'ยินดีต้อนรับนะ ขอให้วันนี้มีเรื่องดี ๆ ให้ยิ้มได้บ้าง 😊',
+    'พร้อมเริ่มอีกวันแล้ว ขอบคุณที่เป็นส่วนหนึ่งของทีมนะ 🍓',
+    'ขอให้วันนี้งานราบรื่น และมีเวลาพักดื่มน้ำด้วยนะ 🍊',
+    'ดีใจที่ได้เจอกัน ขอให้วันนี้ผ่านไปด้วยดีนะ 🌤️',
+    'งานของคุณช่วยให้ทีมเดินต่อได้ ขอบคุณที่มาช่วยกันนะ 💚',
+    'เริ่มงานตามจังหวะของตัวเองได้เลย ขอเป็นกำลังใจให้นะ 🌱',
+    'ขอให้วันนี้เจอเรื่องดี ๆ และมีเพื่อนร่วมงานช่วยกันนะ 😊',
+    'ขอบคุณที่อยู่ด้วยกันอีกวัน ขอให้วันนี้ใจดีกับคุณนะ 🌷',
+    'ขอให้วันนี้มีทั้งงานที่ราบรื่นและช่วงพักที่สบายใจนะ 🍃',
+    'มาแล้วใช่ไหม ยินดีต้อนรับนะ ขอให้วันนี้เป็นวันที่ดีของคุณ ☀️',
+  ],
+  CHECK_OUT: [
+    'ขอบคุณสำหรับวันนี้นะ เดินทางกลับบ้านปลอดภัย 🚗',
+    'เก่งมากเลยที่ผ่านวันนี้มาได้ กลับถึงบ้านแล้วพักให้เต็มที่นะ 🌙',
+    'ถ้าวันนี้เหนื่อย ขอให้คืนนี้ได้พัก พรุ่งนี้ค่อยเริ่มใหม่ด้วยกันนะ 💚',
+    'ขอบคุณที่ช่วยทีมมาตลอดวันนี้ ถึงเวลาพักแล้วนะ 🍃',
+    'เดินทางดี ๆ นะ ขอให้คืนนี้มีเวลาทำอะไรที่ชอบบ้าง 🌟',
+    'ขอบคุณสำหรับทุกอย่างที่ช่วยกันทำในวันนี้ กลับบ้านดี ๆ นะ 🏡',
+    'วันนี้ทำมามากแล้ว หาอะไรอร่อย ๆ กินแล้วพักนะ 🍊',
+    'ขอบคุณที่ดูแลทั้งงานและคนรอบตัว วันนี้อย่าลืมดูแลตัวเองด้วยนะ 💛',
+    'ขอให้ทางกลับบ้านราบรื่น ขอบคุณที่มาช่วยกันอีกวันนะ 🌙',
+    'เลิกงานแล้ว วางเรื่องงานไว้ก่อนก็ได้นะ พักให้สบายใจ 🌿',
+    'ขอบคุณนะ งานวันนี้ผ่านไปได้เพราะทุกคนช่วยกัน รวมถึงคุณด้วย 💚',
+    'ถ้าวันนี้มีเรื่องยาก ๆ เราเห็นความพยายามของคุณนะ กลับบ้านดี ๆ ครับ 🌤️',
+    'จบงานวันนี้แล้ว ขอให้กลับถึงบ้านอย่างปลอดภัยและหลับสบาย 🏡',
+  ],
+};
+
+async function attendanceConfirmation(db, employeeCode, subject, event) {
+  const date = bangkokWorkDate(new Date(event.recorded_at));
+  const day = Date.parse(date + 'T00:00:00Z') / 86400000;
+  const offset = [...employeeCode].reduce((hash, character) => hash + character.codePointAt(0), 0);
+  const choices = attendanceMessages[event.action];
+  const appreciation = { message: choices[((day + offset) % choices.length + choices.length) % choices.length], occasions: [] };
+  if (event.action === 'CHECK_IN') {
+    try {
+      const application = await db.prepare(
+        "SELECT birth_date FROM employee_applications WHERE line_user_id = ? AND status = 'APPROVED' AND birthday_greeting = 1"
+      ).bind(subject).first();
+      if (application?.birth_date && application.birth_date.slice(5, 10) === date.slice(5, 10)) {
+        appreciation.occasions.push('🎂 สุขสันต์วันเกิดนะ ขอให้ปีนี้มีแต่เรื่องดี ๆ เข้ามา ดีใจที่มีคุณอยู่กับทีมของเรา');
+      }
+      const archive = await db.prepare(
+        "SELECT 1 AS available FROM sqlite_schema WHERE type = 'table' AND name = 'legacy_archive_Employee_Master'"
+      ).first();
+      if (archive) {
+        const { results } = await db.prepare(
+          'SELECT start_date FROM legacy_archive_Employee_Master WHERE line_uid = ? LIMIT 2'
+        ).bind(subject).all();
+        const startDate = results.length === 1 && typeof results[0].start_date === 'string'
+          ? results[0].start_date.slice(0, 10) : '';
+        const years = Number(date.slice(0, 4)) - Number(startDate.slice(0, 4));
+        if (validLeaveDate(startDate) && years > 0 && startDate.slice(5) === date.slice(5)) {
+          appreciation.occasions.push('🎉 วันนี้ครบ ' + years + ' ปีที่เราทำงานด้วยกัน ขอบคุณสำหรับทุกวันที่มาช่วยกันนะ คุณเป็นคนสำคัญของทีมเรา');
+        }
+      }
+    } catch {
+      // Optional greetings must never change the outcome of recorded attendance.
+    }
+  }
+  return response({ event, appreciation });
+}
+
+async function recordTestAttendance(request, db, employee, subject) {
   if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-') ||
       !employee.home_branch_id.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
@@ -874,7 +942,7 @@ async function recordTestAttendance(request, db, employee) {
     'SELECT event_id, action, work_date, recorded_at FROM attendance_events WHERE employee_code = ? AND idempotency_key = ?'
   ).bind(employee.employee_code, key).first();
   if (previous) return previous.action === action
-    ? response({ event: previous }) : response({ error: 'attendance_conflict' }, 409);
+    ? attendanceConfirmation(db, employee.employee_code, subject, previous) : response({ error: 'attendance_conflict' }, 409);
 
   if (![latitude, longitude, accuracy].every(Number.isFinite) ||
       Math.abs(latitude) > 90 || Math.abs(longitude) > 180 || accuracy < 0 || accuracy > 100) {
@@ -934,7 +1002,7 @@ async function recordTestAttendance(request, db, employee) {
     ).bind(employee.employee_code, workDate, action).first();
     return response({ error: 'attendance_conflict', event: alreadyRecorded ?? null }, 409);
   }
-  return response({ event });
+  return attendanceConfirmation(db, employee.employee_code, subject, event);
 }
 
 function liffPage(env) {
@@ -985,6 +1053,10 @@ function liffPage(env) {
   .clock-note { margin-top: 10px; font-size: .88rem; }
   [role="status"]:not(:empty) { overflow-wrap: anywhere; }
   #clock-status:not(:empty) { margin: 10px 0; background: #f2f8ea; border-radius: 12px; padding: 10px; }
+  #clock-appreciation:not([hidden]) { padding: .85rem 1rem; border-radius: 14px; background: #fff5df; color: #374d36; }
+  #clock-appreciation p { margin: 0; }
+  #clock-appreciation p + p { margin-top: .6rem; }
+  #clock-appreciation .occasion { font-weight: 650; }
   form label { display: block; margin: 10px 0; }
   form input:not([type="checkbox"]), form select, section > label select { display: block; width: 100%; min-width: 0; min-height: 44px;
     padding: 7px 10px; border: 1px solid #a8bca1; border-radius: 11px; background: #fcfef9; color: inherit; font: inherit; }
@@ -1075,7 +1147,10 @@ function liffPage(env) {
       <button type="button" data-test-action="CHECK_IN">เช็กอินจำลอง</button>
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์จำลอง</button>
     </div>
-    <p id="clock-status" role="status"></p>
+    <div aria-live="polite" aria-atomic="true">
+      <p id="clock-status"></p>
+      <div id="clock-appreciation" hidden></div>
+    </div>
     <p class="hint clock-note">ระบบบันทึกเวลาเข้า–ออกตามเวลามาตรฐานประเทศไทย (UTC+7) จากเซิร์ฟเวอร์ การตั้งเวลาบนมือถือไม่มีผลต่อเวลาที่บันทึก</p>
     <div id="checkout-reminder" hidden>
       <p>เช็กอินมาอย่างน้อย 11 ชั่วโมงแล้ว ยังทำงานอยู่หรือลืมเช็กเอาต์?</p>
@@ -2741,6 +2816,9 @@ attendance.addEventListener('click', async event => {
   const action = event.target.dataset.testAction;
   if (!action) return;
   const status = document.getElementById('clock-status');
+  const appreciation = document.getElementById('clock-appreciation');
+  appreciation.hidden = true;
+  appreciation.replaceChildren();
   const buttons = attendance.querySelectorAll('button');
   buttons.forEach(item => { item.disabled = true; });
   try {
@@ -2783,6 +2861,18 @@ attendance.addEventListener('click', async event => {
       if (result.ok) setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'จำลองสำเร็จ ' + time : label + 'ไว้แล้วเมื่อ ' + time;
+      if (result.ok && data.appreciation) {
+        const thankYou = document.createElement('p');
+        thankYou.textContent = data.appreciation.message;
+        const occasions = data.appreciation.occasions.map(message => {
+          const greeting = document.createElement('p');
+          greeting.className = 'occasion';
+          greeting.textContent = message;
+          return greeting;
+        });
+        appreciation.replaceChildren(...occasions, thankYou);
+        appreciation.hidden = false;
+      }
     } else {
       const messages = {
         attendance_conflict: 'ยังเช็กเอาต์ไม่ได้ กรุณาเช็กอินก่อน',

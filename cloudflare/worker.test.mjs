@@ -127,6 +127,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-08T12:00:00Z') });
   const first = await write('CHECK_IN', checkIn);
   assert.equal(first.status, 200);
+  const firstGreeting = (await first.clone().json()).appreciation;
+  assert.ok(firstGreeting.message);
+  assert.deepEqual(firstGreeting.occasions, []);
   const retry = await write('CHECK_IN', checkIn);
   assert.deepEqual(await retry.json(), await first.json());
   assert.equal((await write('CHECK_IN', checkOut)).status, 409);
@@ -140,12 +143,16 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await write('CHECK_OUT', checkOut, {}, { confirmedCheckIn: 'other' })).status, 409);
   const overnight = await write('CHECK_OUT', checkOut, {}, { confirmedCheckIn: warning.check_in_id });
   assert.equal(overnight.status, 200);
-  assert.equal((await overnight.json()).event.work_date, '2026-12-08');
+  const overnightResult = await overnight.json();
+  assert.equal(overnightResult.event.work_date, '2026-12-08');
+  assert.match(overnightResult.appreciation.message, /พัก|กลับบ้าน|กลับถึงบ้าน|เดินทาง|ขอบคุณ/);
   assert.equal(db.prepare('SELECT count(*) AS n FROM attendance_events WHERE latitude IS NOT NULL AND selfie_jpeg_base64 IS NOT NULL').get().n, 2);
   t.mock.timers.setTime(Date.parse('2026-12-09T03:00:00Z'));
   const next = await write('CHECK_IN', '00000000-0000-0000-0000-000000000003');
   assert.equal(next.status, 200);
-  assert.equal((await next.json()).event.work_date, '2026-12-09');
+  const nextResult = await next.json();
+  assert.equal(nextResult.event.work_date, '2026-12-09');
+  assert.notEqual(nextResult.appreciation.message, firstGreeting.message);
   t.mock.timers.setTime(Date.parse('2026-12-09T12:00:00Z'));
   assert.equal((await write('CHECK_OUT', '00000000-0000-0000-0000-000000000004')).status, 200);
   assert.equal((await write('CHECK_IN', checkIn, { HR_ENVIRONMENT: 'production' })).status, 404);
@@ -291,6 +298,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(db.prepare('SELECT employer_code FROM registration_options WHERE option_id = ?').get('test-office').employer_code, null);
   const application = {
     firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
+    birthDate: '2000-12-10', birthdayGreeting: true,
     documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
   };
   assert.equal((await api('registration', 'applicant-token', { ...application, birthDate: '2026-02-30' })).status, 400);
@@ -327,7 +335,11 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.ok(managerStaff.every(person => person.payroll_group === 'retail'));
   assert.ok(ownerStaff.every(person => !Object.hasOwn(person, 'line_user_id')));
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 409);
-  assert.equal((await applicantCheckIn()).status, 200);
+  const birthdayResult = await applicantCheckIn();
+  assert.equal(birthdayResult.status, 200);
+  assert.match((await birthdayResult.json()).appreciation.occasions[0], /สุขสันต์วันเกิด/);
+  db.exec("UPDATE employee_applications SET birthday_greeting = 0 WHERE line_user_id = 'applicant-line'");
+  assert.deepEqual((await (await applicantCheckIn()).json()).appreciation.occasions, []);
   db.exec("INSERT INTO employees VALUES('TEST-RETAIL','retail-line','retail','STAFF','TEST-P CL',1)");
   const retailSchedule = await (await api('my-schedule?month=2026-12', 'retail-token')).json();
   assert.equal(retailSchedule.days[0].workDate, '2026-11-21');
@@ -404,19 +416,23 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(`
     CREATE TABLE legacy_archive_Payroll_Period (payroll_period, start_date, end_date);
     CREATE TABLE legacy_archive_Branches (_source_row, branch_id, branch_name);
-    CREATE TABLE legacy_archive_Employee_Master (employee_code, first_name, last_name, nickname);
+    CREATE TABLE legacy_archive_Employee_Master (employee_code, first_name, last_name, nickname, line_uid, start_date);
     CREATE TABLE legacy_archive_Attendance_Log (_source_row, employee_code, date, datetime, check_type, branch_id, photo_url);
     INSERT INTO legacy_archive_Payroll_Period VALUES
       ('2026-09','2026-08-21T00:00:00','2026-09-20T00:00:00'),
       ('2026-10','2026-09-21T00:00:00','2026-10-20T00:00:00'),
       ('2026-11','2026-10-21T00:00:00','2026-11-20T00:00:00');
     INSERT INTO legacy_archive_Branches VALUES (1, 'HQ', 'สำนักงานใหญ่');
-    INSERT INTO legacy_archive_Employee_Master VALUES ('LEGACY-1', 'Example', 'Staff', 'Tester');
+    INSERT INTO legacy_archive_Employee_Master VALUES ('LEGACY-1', 'Example', 'Staff', 'Tester', 'mock-line', '2024-12-08T00:00:00');
     INSERT INTO legacy_archive_Attendance_Log VALUES
       (1,'LEGACY-1','2026-09-20T00:00:00','2026-09-21T01:05:00','CHECK_OUT','HQ','https://drive.google.com/file/d/example/view'),
       (2,'LEGACY-1','2026-09-21T00:00:00','2026-09-21T08:05:00','CHECK_IN','HQ','https://example.com/photo'),
       (3,'LEGACY-2','2026-09-21T00:00:00','2026-09-21T08:00:00','CHECK_IN','HQ',NULL);
   `);
+  const anniversary = (await (await write('CHECK_IN', checkIn)).json()).appreciation;
+  assert.match(anniversary.occasions[0], /ครบ 2 ปี/);
+  const offDate = (await (await write('CHECK_IN', '00000000-0000-0000-0000-000000000003')).json()).appreciation;
+  assert.deepEqual(offDate.occasions, []);
   const archivedHistory = 'legacy-attendance-history?code=LEGACY-1';
   assert.equal((await api(archivedHistory, 'manager-token')).status, 403);
   assert.equal((await api(archivedHistory + '&month=2026-13', 'owner-token')).status, 400);
