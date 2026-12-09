@@ -1423,14 +1423,6 @@ function liffPage(env) {
     <p id="attendance-calendar-period"></p>
     <p id="attendance-calendar-status" role="status"></p>
     <div class="calendar-scroll" id="attendance-calendar"></div>
-    <h3>เวลาเข้า–ออกรายวัน</h3>
-    <form id="team-attendance-form">
-      <label>วันที่ทำงาน <input type="date" name="date"><output></output></label>
-      <button type="submit">ดูรายการ</button>
-    </form>
-    <label>สาขา <select id="team-attendance-branch" disabled></select></label>
-    <p id="team-attendance-status" role="status"></p>
-    <div id="team-attendance-list"></div>
   </section>
   <section class="card" id="attendance-export" hidden>
     <h2>ส่งออกเวลาเข้า–ออก</h2>
@@ -1970,7 +1962,6 @@ myScheduleForm.addEventListener('submit', event => {
   event.preventDefault();
   void loadMySchedule();
 });
-const teamAttendanceForm = document.getElementById('team-attendance-form');
 const calendarForm = document.getElementById('attendance-calendar-form');
 const exportForm = document.getElementById('attendance-export-form');
 exportForm.addEventListener('submit', async event => {
@@ -2069,6 +2060,10 @@ function renderPersonCalendars(period, people, daily, legacy) {
     }
     const grid = document.createElement('div');
     grid.className = 'calendar-scroll';
+    const dayDetail = document.createElement('div');
+    dayDetail.setAttribute('aria-live', 'polite');
+    dayDetail.hidden = true;
+    let dayRequest;
     grid.append(buildDateGrid(period.startDate, period.endDate, 'ปฏิทิน ' + name, (date, number) => {
       const day = days.get(date);
       const button = document.createElement('button');
@@ -2091,15 +2086,13 @@ function renderPersonCalendars(period, people, daily, legacy) {
         }
       }
       button.onclick = () => {
-        const input = teamAttendanceForm.elements.date;
-        input.value = date;
-        input.dispatchEvent(new Event('input'));
-        teamAttendanceForm.scrollIntoView({ block: 'start' });
-        void loadTeamAttendance('', person.employee_code);
+        dayRequest?.abort();
+        dayRequest = new AbortController();
+        void loadCalendarDay(date, person.employee_code, dayDetail, dayRequest.signal);
       };
       return button;
     }));
-    card.append(heading, stats, grid);
+    card.append(heading, stats, grid, dayDetail);
     return card;
   }));
 }
@@ -2153,7 +2146,6 @@ function setAttendanceFiltersVisible() {
   document.getElementById('attendance-branch-field').hidden = group.value === 'office';
   document.getElementById('attendance-month').hidden = legacy;
   document.getElementById('attendance-legacy-period').hidden = !legacy;
-  teamAttendanceForm.elements.date.required = legacy;
 }
 
 calendarForm.addEventListener('change', event => {
@@ -2163,104 +2155,50 @@ calendarForm.addEventListener('change', event => {
   if ([source, group].includes(event.target)) branch.replaceChildren();
   if (event.target === group) month.value = '';
   setAttendanceFiltersVisible();
-  const dateInput = teamAttendanceForm.elements.date;
-  dateInput.value = '';
-  dateInput.dispatchEvent(new Event('input'));
-  document.getElementById('team-attendance-branch').disabled = true;
-  document.getElementById('team-attendance-branch').onchange = null;
-  document.getElementById('team-attendance-list').replaceChildren();
-  document.getElementById('team-attendance-status').textContent = '';
   void loadAttendanceCalendar();
 });
 calendarForm.addEventListener('submit', event => {
   event.preventDefault();
   void loadAttendanceCalendar();
 });
-async function loadTeamAttendance(selectedBranch = '', selectedEmployee = calendarForm.elements.employee.value) {
-  const branch = document.getElementById('team-attendance-branch');
-  const list = document.getElementById('team-attendance-list');
-  const message = document.getElementById('team-attendance-status');
-  const button = teamAttendanceForm.querySelector('button');
-  if (button.disabled) return;
+async function loadCalendarDay(day, employeeCode, detail, signal) {
   const source = calendarForm.elements.source.value;
   const groupFilter = calendarForm.elements.group.value;
   const legacy = source === 'legacy';
-  const day = teamAttendanceForm.elements.date.value;
-  if (legacy && !day) {
-    message.textContent = 'เลือกวันที่ในปฏิทินเพื่อดูรายการ';
-    return;
-  }
-  button.disabled = true;
-  branch.disabled = true;
-  branch.onchange = null;
-  list.replaceChildren();
+  const heading = document.createElement('h4');
+  heading.textContent = formatThaiDate(day);
+  const message = document.createElement('p');
   message.textContent = 'กำลังโหลดเวลาเข้า–ออก…';
+  detail.replaceChildren(heading, message);
+  detail.hidden = false;
+  heading.scrollIntoView({ block: 'nearest' });
   try {
     const params = new URLSearchParams(legacy ? { source, brand: groupFilter } : { group: groupFilter === 'office' ? 'office' : 'retail' });
-    if (selectedEmployee) params.set('employee', selectedEmployee);
-    if (day) params.set('date', day);
-    const result = await fetch('/api/staging/team-attendance?' + params,
-      {headers: requestHeaders()});
+    params.set('employee', employeeCode);
+    params.set('date', day);
+    const result = await fetch('/api/staging/team-attendance?' + params, { headers: requestHeaders(), signal });
     if (!result.ok) throw new Error();
-    const { workDate, events } = await result.json();
-    if (source !== calendarForm.elements.source.value || groupFilter !== calendarForm.elements.group.value) return;
-    const groups = new Map();
+    const { events } = await result.json();
+    if (signal.aborted) return;
+    if (!events.length) {
+      message.textContent = 'ไม่มีรายการลงเวลาวันนี้';
+      return;
+    }
+    const rows = document.createElement('ul');
     for (const event of events) {
-      if (!groups.has(event.branch_id)) groups.set(event.branch_id, {name: event.branch_name, events: []});
-      groups.get(event.branch_id).events.push(event);
+      const row = document.createElement('li');
+      const label = event.action === 'LEAVE' ? 'ลาอนุมัติแล้ว' : archiveActionLabel(event.action);
+      const time = event.recorded_at ? (legacy ? archiveFieldValue('วันเวลา', event.recorded_at) :
+        formatThaiTime(event.recorded_at)) : '';
+      row.textContent = [label, time, event.branch_name,
+        event.approved_correction ? 'พนักงานแจ้งเวลาและอนุมัติแล้ว' : ''].filter(Boolean).join(' · ');
+      rows.append(row);
     }
-    branch.replaceChildren(new Option('ทุกสาขาที่มีรายการ', ''), ...Array.from(groups,
-      ([id, group]) => new Option(group.name, id)));
-    if (selectedBranch) {
-      if (!groups.has(selectedBranch)) {
-        branch.add(new Option(calendarForm.elements.branch.selectedOptions[0]?.textContent ?? selectedBranch, selectedBranch));
-      }
-      branch.value = selectedBranch;
-    }
-    branch.onchange = () => {
-      let count = 0;
-      const cards = [];
-      for (const [id, group] of groups) {
-        if (branch.value && branch.value !== id) continue;
-        count += group.events.length;
-        const heading = document.createElement('h3');
-        heading.textContent = group.name;
-        const rows = document.createElement('ul');
-        for (const event of group.events) {
-          const row = document.createElement('li');
-          const name = event.nickname || [event.first_name, event.last_name].filter(Boolean).join(' ') || event.employee_code;
-          row.textContent = legacy ? [name, event.employee_code, archiveActionLabel(event.action),
-            archiveFieldValue('วันเวลา', event.recorded_at)].filter(Boolean).join(' · ') :
-            name + ' · ' + (event.action === 'LEAVE' ? 'ลาอนุมัติแล้ว' :
-            (event.action === 'CHECK_IN' ? 'เข้า ' : 'ออก ') + formatThaiTime(event.recorded_at) +
-            (event.approved_correction ? ' · พนักงานแจ้งเวลาและอนุมัติแล้ว' : ''));
-          if (legacy && event.photoUrl) {
-            const link = document.createElement('a');
-            link.href = event.photoUrl;
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
-            link.textContent = 'ดูรูป';
-            row.append(' · ', link);
-          }
-          rows.append(row);
-        }
-        cards.push(heading, rows);
-      }
-      list.replaceChildren(...cards);
-      message.textContent = formatThaiDate(workDate) + ' · ' + (count ? count + ' รายการ' : 'ไม่มีรายการ');
-    };
-    branch.disabled = groups.size === 0;
-    branch.onchange();
+    message.replaceWith(rows);
   } catch {
-    message.textContent = 'โหลดข้อมูลไม่ได้ กรุณาลองอีกครั้ง';
-  } finally {
-    button.disabled = false;
+    if (!signal.aborted) message.textContent = 'โหลดรายการไม่ได้ ลองกดวันที่อีกครั้ง';
   }
 }
-teamAttendanceForm.addEventListener('submit', event => {
-  event.preventDefault();
-  void loadTeamAttendance(calendarForm.elements.branch.value);
-});
 async function loadAttendanceHistory() {
   const label = document.getElementById('history-status');
   const list = document.getElementById('history-events');
