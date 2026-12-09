@@ -2977,7 +2977,12 @@ function employmentActions(person, legacy) {
     ['สาขาประจำ', person.permanent.branch_name],
     ['มีผลวันที่', formatThaiDate(person.permanent.start_date)],
   ]));
-  if (!canManageEmployment) return panel;
+  if (!canManageEmployment) {
+    const message = document.createElement('p');
+    message.textContent = 'ขณะนี้ดูข้อมูลได้ การย้ายสาขาและบันทึกลาออกจะเปิดเมื่อฐานข้อมูลพร้อม';
+    panel.append(message);
+    return panel;
+  }
   const form = document.createElement('form');
   const field = (caption, input) => {
     const label = document.createElement('label');
@@ -3112,7 +3117,7 @@ function renderStaffList() {
     const body = document.createElement('div');
     body.className = 'staff-profile';
     profile.append(summary, body);
-    if (canChangeStaffAccess && (legacy || person.role === 'STAFF')) body.append(employmentActions(person, legacy));
+
     if (!legacy) body.append(staffFields([['ชื่อ-นามสกุล', name || '—'], ['ชื่อเล่น', person.nickname || '—'],
       ['สาขา', person.branch_name || '—'], ['รอบตัดเวลา', person.payroll_group === 'office' ? '26–25' : '21–20']]));
     if (legacy) {
@@ -3150,7 +3155,7 @@ function renderStaffList() {
             }
             return group;
           });
-          archive.replaceChildren(attendancePhotoCard(latestPhoto), legacyAttendancePanel(person.employee_code), ...profileSections);
+          archive.replaceChildren(...profileSections, attendancePhotoCard(latestPhoto), legacyAttendancePanel(person.employee_code));
           loaded = true;
           status.textContent = '';
         } catch {
@@ -3164,6 +3169,7 @@ function renderStaffList() {
       profile.addEventListener('toggle', () => { if (profile.open) void openArchive(); });
       body.append(status, button, archive);
     }
+    if (canChangeStaffAccess && (legacy || person.role === 'STAFF')) body.append(employmentActions(person, legacy));
     row.append(profile);
     if (!legacy && canChangeStaffAccess) {
       profile.addEventListener('toggle', async () => {
