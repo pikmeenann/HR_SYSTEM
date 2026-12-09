@@ -379,6 +379,9 @@ test('staging attendance persists exactly one event per action and recovers retr
     .all('TEST-001').map(row => row.active), [0, 1]);
   const managerDirectory = await (await api('staff-directory', 'manager-token')).json();
   assert.deepEqual(managerDirectory.legacyEmployees, []);
+  const archivedRecord = 'legacy-employee-record?code=LEGACY-1';
+  assert.equal((await api(archivedRecord, 'manager-token')).status, 403);
+  assert.equal((await api(archivedRecord, 'owner-token')).status, 403);
   const ownerDirectory = await (await api('staff-directory', 'owner-token')).json();
   assert.deepEqual(ownerDirectory.legacyEmployees, []);
   db.exec("UPDATE legacy_roster_reviewer SET employee_code='TEST-OWNER', line_user_id='owner-line' WHERE id=1");
@@ -386,6 +389,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.deepEqual(ownerWithLegacy.legacyEmployees.map(row => [row.employee_code, row.branch_name, row.active]),
     [['LEGACY-1', 'สำนักงานใหญ่', 1]]);
   assert.ok(!ownerWithLegacy.employees.some(row => row.employee_code === 'LEGACY-1'));
+  assert.equal((await api(archivedRecord, 'owner-token')).status, 404);
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {

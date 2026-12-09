@@ -89,6 +89,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee);
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
+  if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
@@ -429,6 +430,49 @@ async function readLegacyRoster(db) {
     'FROM legacy_roster_preview ORDER BY branch_order, branch_code, active DESC, employee_code'
   ).all();
   return results;
+}
+
+async function legacyEmployeeRecord(request, env, viewer, subject) {
+  if (viewer.role !== 'OWNER' || !await canPreviewLegacyRoster(env, viewer, subject)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
+  const code = new URL(request.url).searchParams.get('code');
+  if (!code || code.length > 100) return response({ error: 'invalid_employee_code' }, 400);
+  const db = env.HR_DB;
+  const archive = await db.prepare(
+    "SELECT 1 AS available FROM sqlite_schema WHERE type = 'table' AND name = 'legacy_archive_import_manifest'"
+  ).first();
+  if (!archive) return response({ error: 'archive_unavailable' }, 404);
+  const employee = await db.prepare(
+    'SELECT 1 AS found FROM legacy_archive_Employee_Master WHERE employee_code = ?'
+  ).bind(code).first();
+  if (!employee) return response({ error: 'employee_not_found' }, 404);
+  const queries = [
+    ['ข้อมูลการจ้าง', `SELECT position AS ตำแหน่ง, employee_type AS ประเภทพนักงาน, start_date AS วันเริ่มงาน,
+      employment_status AS สถานะการจ้าง, birth_date AS วันเกิด, national_id AS เลขประจำตัว,
+      passport_no AS หนังสือเดินทาง FROM legacy_archive_Employee_Master WHERE employee_code = ?`],
+    ['ข้อมูลติดต่อ', `SELECT phone AS โทรศัพท์, current_address AS ที่อยู่ปัจจุบัน, registered_address AS ที่อยู่ทะเบียน,
+      emergency_name AS ผู้ติดต่อฉุกเฉิน, emergency_phone AS เบอร์ฉุกเฉิน
+      FROM legacy_archive_Employee_Contact WHERE employee_code = ?`],
+    ['ทะเบียนเอกสาร', `SELECT doc_type AS ประเภท, doc_status AS สถานะ, file_name AS ชื่อไฟล์, expire_date AS วันหมดอายุ
+      FROM legacy_archive_Employee_Documents WHERE employee_code = ? ORDER BY _source_row DESC`],
+    ['ข้อมูลเงินเดือน', `SELECT salary_type AS ประเภทค่าจ้าง, base_salary AS ฐานเงินเดือน, daily_wage AS ค่าจ้างรายวัน,
+      hourly_ot_rate AS ค่าโอทีต่อชั่วโมง, bank_name AS ธนาคาร, bank_account_no AS เลขบัญชี,
+      social_security_status AS สถานะประกันสังคม FROM legacy_archive_Employee_Payroll_Profile WHERE employee_code = ?`],
+    ['ยอดจ่ายย้อนหลัง', `SELECT payroll_period AS รอบ, gross_amount AS รายได้รวม, deduct_amount AS ยอดหัก,
+      net_amount AS ยอดสุทธิ, status AS สถานะ FROM legacy_archive_Payroll_Summary
+      WHERE employee_code = ? ORDER BY payroll_period DESC`],
+    ['ยอดวันลา', `SELECT year AS ปี, sick_entitlement AS สิทธิลาป่วย, sick_used AS ใช้ลาป่วย,
+      personal_entitlement AS สิทธิลากิจ, personal_used AS ใช้ลากิจ, vacation_entitlement AS สิทธิลาพักร้อน,
+      vacation_used AS ใช้ลาพักร้อน FROM legacy_archive_Employee_Leave_Balance WHERE employee_code = ? ORDER BY year DESC`],
+    ['เวลาเข้างานล่าสุด 50 รายการ', `SELECT datetime AS วันเวลา, check_type AS รายการ, branch_id AS รหัสสาขา,
+      status AS สถานะ FROM legacy_archive_Attendance_Log WHERE employee_code = ?
+      ORDER BY datetime DESC, _source_row DESC LIMIT 50`],
+  ];
+  const sections = await Promise.all(queries.map(async ([title, query]) => ({
+    title, rows: (await db.prepare(query).bind(code).all()).results,
+  })));
+  return response({ sections });
 }
 
 async function staffDirectory(env, reviewer, subject) {
@@ -1989,6 +2033,43 @@ function renderStaffList() {
       fields.append(term, description);
     }
     profile.append(summary, fields);
+    if (legacy) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = 'เปิดแฟ้มข้อมูลเดิม';
+      const archive = document.createElement('div');
+      archive.setAttribute('aria-live', 'polite');
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        archive.textContent = 'กำลังโหลดแฟ้มพนักงาน…';
+        try {
+          const result = await fetch('/api/staging/legacy-employee-record?code=' + encodeURIComponent(person.employee_code),
+            { headers: requestHeaders() });
+          if (!result.ok) throw new Error();
+          const { sections } = await result.json();
+          archive.replaceChildren(...sections.map(({ title, rows }) => {
+            const group = document.createElement('details');
+            const label = document.createElement('summary');
+            label.textContent = title;
+            group.append(label);
+            for (const row of rows) {
+              const values = document.createElement('p');
+              values.textContent = Object.entries(row).filter(([, value]) => value !== null && value !== '')
+                .map(([key, value]) => key + ' ' + value).join(' · ');
+              group.append(values);
+            }
+            if (!rows.length) group.append('ไม่มีข้อมูลในไฟล์เดิม');
+            return group;
+          }));
+          button.hidden = true;
+        } catch {
+          archive.textContent = 'เปิดแฟ้มข้อมูลเดิมไม่ได้ในขณะนี้';
+        } finally {
+          button.disabled = false;
+        }
+      });
+      profile.append(button, archive);
+    }
     row.append(profile);
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF') {
       const button = document.createElement('button');
@@ -2433,6 +2514,7 @@ export default {
       ['POST /api/staging/application-review', 'application-decision'],
       ['GET /api/staging/application-document', 'application-document'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
+      ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],
       ['POST /api/staging/staff-access', 'staff-access'],
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
       ['GET /api/staging/attendance-history', 'attendance-history'],
