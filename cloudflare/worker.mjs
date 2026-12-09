@@ -1574,8 +1574,8 @@ function liffPage(env) {
   .staff-branch[data-brand="cado"] { --branch-bg: #e8f4e9; --branch-border: #a4c9a6; }
   .staff-branch[data-brand="pikmee"]:nth-child(even) { --branch-bg: #fff6e6; }
   .staff-branch[data-brand="cado"]:nth-child(even) { --branch-bg: #f0f8ee; }
-  .staff-branch h3 { margin: .15rem .2rem .6rem; display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: 1rem; }
-  .staff-branch h3 small { font-weight: 600; border-radius: 1rem; padding: .18rem .55rem; background: #fff; white-space: nowrap; }
+  .staff-branch > h3 { margin: .15rem .2rem .6rem; display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: 1rem; }
+  .staff-branch > h3 small { font-weight: 600; border-radius: 1rem; padding: .18rem .55rem; background: #fff; white-space: nowrap; }
   .staff-branch ul { margin: 0; padding: 0; list-style: none; }
   .staff-branch ul > li { margin-top: .4rem; background: #fff; border-radius: 13px; overflow: hidden; }
   .staff-branch ul > li > details[open] > summary { background: var(--branch-bg); }
@@ -1584,15 +1584,33 @@ function liffPage(env) {
   .staff-management button { justify-self: start; }
   .staff-management h3, .staff-archive h3 { margin: .55rem 0; }
   .staff-archive section { border-top: 1px solid #e5e6de; padding: .6rem 0; }
-  #staff-list summary { min-height: 44px; padding: .65rem .8rem; cursor: pointer; }
-  #staff-list summary small { display: block; margin: .2rem 0 0 1rem; color: #4f6657; }
-  .staff-state { display: inline-block; margin-inline-start: .45rem; padding: .1rem .5rem; border-radius: 999px; background: #e2f1de; color: #24532c; }
+  .staff-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+    gap: .75rem; min-height: 44px; padding: .75rem .9rem; cursor: pointer; list-style: none; }
+  .staff-summary::-webkit-details-marker { display: none; }
+  .staff-summary::after { content: ''; width: .48rem; height: .48rem; margin-inline-end: .2rem;
+    border: solid #476454; border-width: 0 2px 2px 0; transform: rotate(45deg); }
+  details[open] > .staff-summary::after { transform: rotate(225deg); }
+  .staff-summary:focus-visible { outline: 2px solid #315c48; outline-offset: -3px; }
+  .staff-name { display: block; line-height: 1.45; overflow-wrap: anywhere; }
+  .staff-meta { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .55rem; margin-top: .22rem;
+    color: #4f6657; font-size: .8rem; line-height: 1.45; }
+  .staff-code { color: #43594e; font-weight: 650; overflow-wrap: anywhere; }
+  .staff-state { display: inline-block; padding: .1rem .5rem; border-radius: 999px; background: #e2f1de;
+    color: #24532c; white-space: nowrap; }
   .staff-state[data-inactive] { background: #f0eeea; color: #514b40; }
-  .staff-profile { padding: 0 .8rem .8rem; }
-  #staff-list dl { margin: .45rem 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: .6rem; }
-  #staff-list dt { font-size: .8rem; color: #4f6657; }
-  #staff-list dd { margin: .15rem 0 0; overflow-wrap: anywhere; }
-  .staff-archive section > dl + dl { border-top: 1px solid #e5e6de; padding-top: .6rem; }
+  .staff-state[data-transfer] { background: #e9effc; color: #334b82; }
+  .staff-profile { padding: .2rem .8rem .8rem; }
+  .staff-profile .staff-fields { margin: .55rem 0; border: 1px solid #e0e7e0; border-radius: 10px; overflow: hidden; }
+  .staff-profile .staff-field { display: grid; grid-template-columns: minmax(0, clamp(5.5rem, 34%, 10rem)) minmax(0, 1fr);
+    gap: .65rem; align-items: start; padding: .48rem .65rem; background: #fff; }
+  .staff-profile .staff-field:nth-child(odd) { background: #f7faf7; }
+  .staff-profile .staff-field + .staff-field { border-top: 1px solid #e0e7e0; }
+  .staff-profile .staff-field dt { font-size: .85rem; font-weight: 700; color: #3d5748; overflow-wrap: anywhere; }
+  .staff-profile .staff-field dd { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
+  @media (max-width: 380px) {
+    .staff-branch, .staff-profile { padding-inline: .5rem; }
+    .staff-profile .staff-field { gap: .45rem; padding-inline: .5rem; }
+  }
   .attendance-photo-card { margin: .75rem 0; padding: .85rem; border: 1px solid #e8dfcb; border-radius: 12px; background: #fcf8ed; }
   .attendance-photo-card h3, .attendance-photo-card p { margin: 0 0 .45rem; }
   .attendance-photo-card img { display: block; width: min(100%, 320px); height: auto; margin-top: .6rem; border-radius: 10px; }
@@ -2813,14 +2831,22 @@ function archiveFieldValue(label, value) {
   return value;
 }
 
-function staffFields(entries) {
+function staffFields(entries, grouped = false) {
   const fields = document.createElement('dl');
+  if (grouped) fields.className = 'staff-fields';
   for (const [label, value] of entries) {
     const term = document.createElement('dt');
     const description = document.createElement('dd');
     term.textContent = label;
     description.textContent = value === '' || value == null ? '—' : archiveFieldValue(label, value);
-    fields.append(term, description);
+    if (grouped) {
+      const row = document.createElement('div');
+      row.className = 'staff-field';
+      row.append(term, description);
+      fields.append(row);
+    } else {
+      fields.append(term, description);
+    }
   }
   return fields;
 }
@@ -2966,17 +2992,17 @@ function employmentActions(person, legacy) {
   panel.append(title);
   if (person.resignation) {
     panel.append(staffFields([['วันที่ลาออก', formatThaiDate(person.resignation.start_date)],
-      ['เหตุผล', person.resignation.reason], ['หมายเหตุ', person.resignation.note || '—']]));
+      ['เหตุผล', person.resignation.reason], ['หมายเหตุ', person.resignation.note || '—']], true));
     return panel;
   }
   if (person.temporary) panel.append(staffFields([
     ['ย้ายชั่วคราวไป', person.temporary.branch_name],
     ['ระยะเวลา', formatThaiDate(person.temporary.start_date) + ' – ' + formatThaiDate(person.temporary.end_date)],
-  ]));
+  ], true));
   if (person.permanent) panel.append(staffFields([
     ['สาขาประจำ', person.permanent.branch_name],
     ['มีผลวันที่', formatThaiDate(person.permanent.start_date)],
-  ]));
+  ], true));
   if (!canManageEmployment) {
     const message = document.createElement('p');
     message.textContent = 'ขณะนี้ดูข้อมูลได้ การย้ายสาขาและบันทึกลาออกจะเปิดเมื่อฐานข้อมูลพร้อม';
@@ -3103,23 +3129,41 @@ function renderStaffList() {
     const name = [person.first_name, person.last_name].filter(Boolean).join(' ');
     const profile = document.createElement('details');
     const summary = document.createElement('summary');
-    summary.textContent = name
-      ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
-    const activeLabel = person.resignation ? 'ลาออกแล้ว' : legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
-    const meta = document.createElement('small');
-    meta.textContent = person.employee_code + (person.temporary ? ' · ย้ายชั่วคราว' : '');
+    summary.className = 'staff-summary';
+    const identity = document.createElement('span');
+    const fullName = document.createElement('strong');
+    fullName.className = 'staff-name';
+    fullName.textContent = name ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
+    const activeLabel = person.resignation ? 'ลาออกแล้ว' :
+      legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
+    const meta = document.createElement('span');
+    meta.className = 'staff-meta';
+    if (name) {
+      const code = document.createElement('span');
+      code.className = 'staff-code';
+      code.textContent = person.employee_code;
+      meta.append(code);
+    }
     const state = document.createElement('span');
     state.className = 'staff-state';
     state.textContent = activeLabel;
     if (!person.active) state.dataset.inactive = '';
     meta.append(state);
-    summary.append(meta);
+    if (person.temporary && !person.resignation) {
+      const transfer = document.createElement('span');
+      transfer.className = 'staff-state';
+      transfer.dataset.transfer = '';
+      transfer.textContent = 'ย้ายชั่วคราว';
+      meta.append(transfer);
+    }
+    identity.append(fullName, meta);
+    summary.append(identity);
     const body = document.createElement('div');
     body.className = 'staff-profile';
     profile.append(summary, body);
 
     if (!legacy) body.append(staffFields([['ชื่อ-นามสกุล', name || '—'], ['ชื่อเล่น', person.nickname || '—'],
-      ['สาขา', person.branch_name || '—'], ['รอบตัดเวลา', person.payroll_group === 'office' ? '26–25' : '21–20']]));
+      ['สาขา', person.branch_name || '—'], ['รอบตัดเวลา', person.payroll_group === 'office' ? '26–25' : '21–20']], true));
     if (legacy) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -3146,7 +3190,7 @@ function renderStaffList() {
             label.textContent = title + (rows.length ? ' (' + rows.length + ')' : '');
             group.append(label);
             for (const row of rows) {
-              group.append(staffFields(Object.entries(row)));
+              group.append(staffFields(Object.entries(row), true));
             }
             if (!rows.length) {
               const empty = document.createElement('p');
