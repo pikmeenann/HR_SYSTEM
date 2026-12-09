@@ -538,6 +538,45 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(fallbackContent, /<sheet name="[^"]+"/);
   assert.doesNotMatch(fallbackContent, /<c r="F7" s="8"><v>/);
 
+  const scheduleQuery = 'monthly-shifts?employeeCode=TEST-001&month=2026-12';
+  assert.equal((await api(scheduleQuery, 'manager-token')).status, 404);
+  const shiftBefore = await (await api(scheduleQuery, 'owner-token')).json();
+  const adjacentDate = '2026-12-17';
+  const shiftEntry = {workDate:adjacentDate, expectedId:null, kind:'shift', branchId:'TEST-OFFICE',
+    startTime:'07:30', endTime:'16:30', breakMinutes:60};
+  assert.equal(shiftBefore.startDate, '2026-11-26');
+  const saveGrid = changes => api('monthly-shifts', 'owner-token', {employeeCode:'TEST-001', month:'2026-12', changes});
+  const created = await saveGrid([shiftEntry, {...shiftEntry, workDate:'2026-12-18', kind:'off'}]);
+  assert.equal(created.status, 200, await created.text());
+  const grid = await (await api(scheduleQuery, 'owner-token')).json();
+  const shiftId = grid.shifts.find(row => row.work_date === adjacentDate).shift_id;
+  assert.equal((await saveGrid([{...shiftEntry, expectedId:shiftId, startTime:'09:30'}])).status, 200);
+  assert.equal((await saveGrid([{...shiftEntry, expectedId:shiftId}, {...shiftEntry, workDate:'2026-12-19'}])).status, 409);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM published_shifts WHERE work_date='2026-12-19'").get().n, 0);
+  const pendingLeave = await api('leave', 'test-token', {type:'VACATION', start:'2026-12-20', end:'2026-12-21'});
+  assert.equal(pendingLeave.status, 201);
+  const workQueue = await (await api('leave-review', 'owner-token')).json();
+  const pending = workQueue.requests.find(row => row.start_date === '2026-12-20');
+  assert.equal(pending.branch_name, 'Test');
+  assert.equal(pending.usage.filter(row => row.year === 2026).length, 3);
+  assert.deepEqual(pending.usage.find(row => row.year === 2026 && row.leave_type === 'VACATION'),
+    { year:2026, leave_type:'VACATION', granted_days:5, used_days:0 });
+
+  db.exec(readFileSync(new URL('./migrations/0014_staff_finances.sql', import.meta.url), 'utf8'));
+  const advanceEntry = {source:'staging', employeeCode:'TEST-001', amount:'245.75'};
+  const advance = {type:'advance', date:'2026-12-21', batchId:'12345678-1234-1234-1234-123456789012', entries:[advanceEntry]};
+  assert.equal((await api('staff-finances', 'manager-token', advance)).status, 400);
+  const cash = await api('staff-finances', 'owner-token', advance);
+  assert.equal(cash.status, 201, await cash.text());
+  assert.equal((await api('staff-finances', 'owner-token', advance)).status, 201);
+  assert.equal((await api('staff-finances', 'owner-token', {...advance, batchId:crypto.randomUUID()})).status, 409);
+  const expense = {...advance, batchId:crypto.randomUUID(), type:'expense', category:'other'};
+  assert.equal((await api('staff-finances', 'owner-token', expense)).status, 400);
+  assert.equal((await api('staff-finances', 'owner-token', {...expense, note:'อุปกรณ์'})).status, 201);
+  const finance = await (await api('staff-finances?date=2026-12-21', 'owner-token')).json();
+  assert.deepEqual(finance.totals.find(group => group.group === 'office').sums,
+    [{source:'staging', people:1, amount_satang:24575}]);
+
   db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
   const employeeChange = 'staff-change';
   const date = (await (await api('staff-directory', 'owner-token')).json()).today;

@@ -86,12 +86,14 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'attendance-history') return attendanceHistory(request, env.HR_DB, employee);
   if (operation === 'my-schedule') return readMySchedule(request, env.HR_DB, employee);
   if (operation?.startsWith('attendance-adjustment-')) return attendanceAdjustments(request, env, employee, identity.sub, operation);
+  if (operation === 'monthly-shifts' || operation === 'save-monthly-shifts') return monthlyShifts(request, env, employee, operation);
   if (operation === 'publish-shift') return publishShift(request, env, employee);
   if (operation?.startsWith('leave-')) return manageLeave(request, env, employee, operation);
   if (operation === 'team-attendance') return teamAttendance(request, env, employee, identity.sub);
   if (operation === 'team-attendance-people') return teamAttendancePeople(request, env, employee, identity.sub);
   if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee, identity.sub);
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee, identity.sub);
+  if (operation === 'staff-finances' || operation === 'save-staff-finances') return staffFinances(request, env, employee, identity.sub, operation);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
@@ -268,22 +270,29 @@ async function readMySchedule(request, db, employee) {
   return response({ month, period, days, source });
 }
 
-async function publishShift(request, env, reviewer) {
-  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
-  const input = await request.json().catch(() => null);
-  const { employeeCode, branchId, workDate, kind, startTime, endTime, breakMinutes } = input ?? {};
+function shiftValues({ workDate, kind, startTime, endTime, breakMinutes }) {
   const date = new Date(workDate + 'T00:00:00Z');
   const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-  if (typeof employeeCode !== 'string' || typeof branchId !== 'string' ||
-      !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== workDate ||
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== workDate ||
       !['shift', 'off'].includes(kind) ||
       (kind === 'shift' && (!clock.test(startTime) || !clock.test(endTime) || startTime === endTime ||
-        !Number.isInteger(breakMinutes) || breakMinutes < 0))) return response({ error: 'invalid_shift' }, 400);
+        !Number.isInteger(breakMinutes) || breakMinutes < 0))) return null;
   const at = time => Date.parse(workDate + 'T' + time + ':00+07:00') / 1000;
   const start = at(kind === 'off' ? '00:00' : startTime);
   const end = kind === 'off' ? start + 86400 : at(endTime) + (endTime < startTime ? 86400 : 0);
   const pause = kind === 'off' ? 0 : breakMinutes;
-  if (pause * 60 >= end - start) return response({ error: 'invalid_shift' }, 400);
+  return pause * 60 < end - start ? { start, end, pause } : null;
+}
+
+async function publishShift(request, env, reviewer) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const input = await request.json().catch(() => null);
+  const { employeeCode, branchId, workDate, kind } = input ?? {};
+  const values = shiftValues(input ?? {});
+  if (!values || typeof employeeCode !== 'string' || typeof branchId !== 'string') {
+    return response({ error: 'invalid_shift' }, 400);
+  }
+  const { start, end, pause } = values;
   const id = crypto.randomUUID();
   try {
     const result = await env.HR_DB.prepare(
@@ -300,6 +309,80 @@ async function publishShift(request, env, reviewer) {
     throw error;
   }
   return response({ shiftId: id }, 201);
+}
+
+async function monthlyShifts(request, env, reviewer, operation) {
+  if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
+  const saving = operation === 'save-monthly-shifts';
+  const data = saving ? await request.json().catch(() => null) : Object.fromEntries(new URL(request.url).searchParams);
+  const { month, employeeCode, changes } = data ?? {};
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month ?? '') || typeof employeeCode !== 'string' ||
+    (saving && (!Array.isArray(changes) || !changes.length || changes.length > 31))) {
+    return response({ error: 'invalid_shift' }, 400);
+  }
+  const db = env.HR_DB;
+  const target = await db.prepare(`SELECT payroll_group FROM employees WHERE employee_code=? AND active=1
+    AND role='STAFF' AND employee_code GLOB 'TEST-*' AND (?=1 OR payroll_group='retail')`)
+    .bind(employeeCode, Number(reviewer.role === 'OWNER')).first();
+  if (!target) return response({ error: 'shift_target_unavailable' }, 404);
+  const { startDate, endDate } = payrollWindow(target.payroll_group, month + '-01');
+  if (!saving) {
+    const { results: shifts } = await db.prepare(`SELECT shift_id, work_date, branch_id, kind, starts_at, ends_at, break_minutes
+      FROM published_shifts WHERE employee_code=? AND work_date BETWEEN ? AND ? ORDER BY work_date, starts_at`)
+      .bind(employeeCode, startDate, endDate).all();
+    return response({ startDate, endDate, shifts });
+  }
+  const allowed = await db.prepare(`SELECT DISTINCT b.branch_id FROM branches b
+    JOIN registration_options o ON o.branch_id=b.branch_id AND o.active=1
+    WHERE b.branch_id GLOB 'TEST-*'`).all();
+  const branches = new Set(allowed.results.filter(row =>
+    (row.branch_id === 'TEST-OFFICE') === (target.payroll_group === 'office')).map(row => row.branch_id));
+  const dates = new Set();
+  const rows = [];
+  for (const entry of changes) {
+    const { workDate, kind, branchId, expectedId } = entry ?? {};
+    const values = kind === 'clear' ? null : shiftValues(entry ?? {});
+    if (!validLeaveDate(workDate) || workDate < startDate || workDate > endDate || dates.has(workDate) ||
+      (expectedId !== null && (typeof expectedId !== 'string' || !expectedId || expectedId.length > 100)) ||
+      (kind === 'clear' ? !expectedId : !values || !branches.has(branchId))) {
+      return response({ error: 'invalid_shift', workDate }, 400);
+    }
+    dates.add(workDate);
+    rows.push({ id:crypto.randomUUID(), expectedId, workDate, kind, branchId, ...values });
+  }
+  const payload = JSON.stringify(rows);
+  const shiftInput = `WITH input AS (SELECT json_extract(value,'$.id') AS id,
+    json_extract(value,'$.expectedId') AS old_id, json_extract(value,'$.workDate') AS work_date,
+    json_extract(value,'$.kind') AS kind, json_extract(value,'$.branchId') AS branch_id,
+    json_extract(value,'$.start') AS starts_at, json_extract(value,'$.end') AS ends_at,
+    json_extract(value,'$.pause') AS pause FROM json_each(?))`;
+  try {
+    // A failed version or scope check violates the shift's required ID and rolls back the batch.
+    await db.batch([
+      db.prepare(shiftInput + ` INSERT INTO published_shifts
+        SELECT NULL, e.employee_code, e.home_branch_id, '', 'off', 0, 1, 0, ?
+        FROM employees e WHERE e.employee_code=? AND (e.active<>1 OR e.role<>'STAFF' OR e.payroll_group<>?
+          OR EXISTS (SELECT 1 FROM input i WHERE
+            (SELECT count(*) FROM published_shifts p WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date)
+              <> CASE WHEN i.old_id IS NULL THEN 0 ELSE 1 END
+            OR (i.old_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM published_shifts p
+              WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date AND p.shift_id=i.old_id))))`)
+        .bind(payload, reviewer.employee_code, employeeCode, target.payroll_group),
+      db.prepare(shiftInput + ` DELETE FROM published_shifts WHERE employee_code=? AND shift_id IN (SELECT old_id FROM input)`)
+        .bind(payload, employeeCode),
+      db.prepare(shiftInput + ` INSERT INTO published_shifts
+        SELECT id, ?, branch_id, work_date, kind, starts_at, ends_at, pause, ? FROM input WHERE kind<>'clear'`)
+        .bind(payload, employeeCode, reviewer.employee_code),
+    ]);
+  } catch (error) {
+    const message = String(error?.message);
+    if (message.includes('shift_overlap')) return response({ error: 'shift_overlap' }, 409);
+    if (message.includes('published_shifts.shift_id') || message.includes('FOREIGN KEY constraint')) {
+      return response({ error: 'shift_changed' }, 409);
+    }
+    throw error;
+  }
+  return response({ saved: dates.size });
 }
 
 function validLeaveDate(date) {
@@ -339,13 +422,30 @@ async function manageLeave(request, env, viewer, operation) {
     return response({ requests, balances, year });
   }
   if (operation === 'leave-queue') {
-    const { results } = await db.prepare(
-      'SELECT r.request_id, r.employee_code, r.leave_type, r.start_date, r.end_date, r.reason FROM leave_requests r ' +
-      'JOIN employees e ON e.employee_code = r.employee_code ' +
-      "WHERE r.status = 'PENDING' AND e.employee_code GLOB 'TEST-*' AND (? = 1 OR e.payroll_group = 'retail') " +
-      'ORDER BY r.submitted_at LIMIT 100'
-    ).bind(viewer.role === 'OWNER' ? 1 : 0).all();
-    return response({ requests: results });
+    const year = Number(bangkokWorkDate(new Date()).slice(0, 4));
+    const { results } = await db.prepare(`WITH pending AS (
+      SELECT r.request_id, r.employee_code, r.leave_type, r.start_date, r.end_date, r.reason, r.submitted_at,
+        a.first_name, a.last_name, a.nickname, b.name AS branch_name
+      FROM leave_requests r JOIN employees e ON e.employee_code=r.employee_code
+      JOIN branches b ON b.branch_id=e.home_branch_id
+      LEFT JOIN employee_applications a ON e.employee_code='TEST-APP-' || a.application_id
+      WHERE r.status='PENDING' AND e.employee_code GLOB 'TEST-*' AND (?=1 OR e.payroll_group='retail')
+      ORDER BY r.submitted_at LIMIT 100
+    ), years AS (
+      SELECT request_id, employee_code, ? AS leave_year FROM pending
+      UNION SELECT request_id, employee_code, CAST(substr(start_date,1,4) AS INTEGER) FROM pending
+      UNION SELECT request_id, employee_code, CAST(substr(end_date,1,4) AS INTEGER) FROM pending
+    ), types(leave_type) AS (VALUES ('SICK'),('VACATION'),('OTHER'))
+    SELECT p.*, (SELECT json_group_array(json_object('year', y.leave_year, 'leave_type', t.leave_type,
+       'granted_days', g.granted_days, 'used_days', COALESCE((
+         SELECT SUM(${leaveChargeForYear.replaceAll('g.leave_year', 'y.leave_year')}) FROM leave_requests r
+         WHERE r.employee_code=y.employee_code AND r.leave_type=t.leave_type AND r.status='APPROVED'
+       ),0)))
+       FROM years y CROSS JOIN types t LEFT JOIN leave_entitlements g
+         ON g.employee_code=y.employee_code AND g.leave_year=y.leave_year AND g.leave_type=t.leave_type
+       WHERE y.request_id=p.request_id) AS usage_json
+    FROM pending p ORDER BY p.submitted_at`).bind(Number(viewer.role === 'OWNER'), year).all();
+    return response({ year, requests: results.map(({ usage_json, ...row }) => ({ ...row, usage: JSON.parse(usage_json) })) });
   }
   const data = await request.json().catch(() => null);
   if (operation === 'leave-submit') {
@@ -823,6 +923,85 @@ async function staffDirectory(env, reviewer, subject) {
     ({ history, resignation, temporary, permanent, ...person }) => person);
   return response({ employees: employeeRows, legacyEmployees: roster, branches, today, staffResignationReasons,
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
+}
+
+function financeGroup(person) {
+  const branch = staffBranchKey(person.home_branch_id);
+  return branch === 'OFFICE' ? 'office' : branch.startsWith('P ') ? 'pikmee' : branch.startsWith('C ') ? 'cado' : '';
+}
+
+async function staffFinances(request, env, viewer, subject, operation) {
+  if (!canManageTestStaff(env, viewer) || env.HR_ENVIRONMENT !== 'staging') {
+    return response({ error:'review_access_required' }, 403);
+  }
+  const saving = operation === 'save-staff-finances';
+  const data = saving ? await request.json().catch(() => null) : Object.fromEntries(new URL(request.url).searchParams);
+  const today = bangkokWorkDate(new Date());
+  const { date = today, type, category, batchId, entries } = data ?? {};
+  if (!validLeaveDate(date) || (saving && (!['expense','advance'].includes(type) ||
+    !Array.isArray(entries) || !entries.length || entries.length > (type === 'expense' ? 1 : 350) ||
+    typeof batchId !== 'string' || !/^[0-9a-f-]{36}$/.test(batchId)))) {
+    return response({ error:'invalid_finance_entry' }, 400);
+  }
+  const db = env.HR_DB;
+  const available = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='staff_finances'").first();
+  if (saving && !available) return response({ error:'finance_unavailable' }, 503);
+  const directory = await (await staffDirectory(env, viewer, subject)).json();
+  const people = [...directory.legacyEmployees.filter(person => person.active).map(person => ({...person, source:'legacy'})),
+    ...directory.employees.filter(person => person.active && person.role === 'STAFF').map(person => ({...person, source:'staging'}))]
+    .map(person => ({ source:person.source, employee_code:person.employee_code, branch_id:staffBranchKey(person.home_branch_id),
+      branch_name:person.branch_name, group:financeGroup(person),
+      payroll_group:person.payroll_group ?? (financeGroup(person) === 'office' ? 'office' : 'retail'),
+      name:[person.nickname, [person.first_name, person.last_name].filter(Boolean).join(' ')].filter(Boolean).join(' · ') }))
+    .filter(person => person.group);
+  const legacyAllowed = viewer.role === 'OWNER' && await canPreviewLegacyRoster(env, viewer, subject);
+  const owner = viewer.role === 'OWNER';
+  const periods = ['office','retail'].filter(group => owner || group === 'retail').map(group => payrollWindow(group, date));
+  if (!saving) {
+    const totals = [];
+    for (const period of periods) {
+      const sums = available ? (await db.prepare(`SELECT source, count(DISTINCT employee_code) AS people,
+          sum(amount_satang) AS amount_satang FROM staff_finances WHERE entry_type='advance'
+          AND payroll_group=? AND work_date BETWEEN ? AND ? AND (source='staging' OR ?=1)
+          GROUP BY source`).bind(period.group, period.startDate, period.endDate, Number(legacyAllowed)).all()).results : [];
+      totals.push({...period, sums});
+    }
+    return response({ available, today, people, totals });
+  }
+  const note = typeof data.note === 'string' ? data.note.trim() : '';
+  if (note.length > 500 || (type === 'expense' &&
+    (!['medical','uniform','other'].includes(category) || (category === 'other' && !note)))) {
+    return response({ error:'invalid_finance_entry' }, 400);
+  }
+  const targets = new Map(people.map(person => [person.source + ':' + person.employee_code, person]));
+  const seen = new Set();
+  const rows = [];
+  for (const entry of entries) {
+    const { source, employeeCode, amount } = entry ?? {};
+    const key = source + ':' + employeeCode;
+    const person = targets.get(key);
+    const amountParts = typeof amount === 'string' && /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(amount);
+    const satang = amountParts && Number(amountParts[1]) * 100 + Number((amountParts[2] ?? '').padEnd(2, '0'));
+    if (!person || seen.has(key) || !satang || satang > 1000000000) return response({ error:'invalid_finance_entry' }, 400);
+    seen.add(key);
+    rows.push({ id:crypto.randomUUID(), source, employeeCode, group:person.payroll_group, branch:person.branch_id, satang });
+  }
+  try {
+    await db.prepare(`INSERT INTO staff_finances
+      (entry_id,source,employee_code,payroll_group,branch_id,entry_type,category,note,work_date,
+       amount_satang,batch_id,recorded_by,recorded_at)
+      SELECT json_extract(value,'$.id'),json_extract(value,'$.source'),json_extract(value,'$.employeeCode'),
+        json_extract(value,'$.group'),json_extract(value,'$.branch'),?,?,?,?,json_extract(value,'$.satang'),?,?,?
+      FROM json_each(?) WHERE true ON CONFLICT(batch_id,source,employee_code) DO NOTHING`)
+      .bind(type, type === 'advance' ? 'advance' : category, note || null, date, batchId,
+        viewer.employee_code, new Date().toISOString(), JSON.stringify(rows)).run();
+  } catch (error) {
+    if (String(error?.message).includes('staff_finances.advance_date')) {
+      return response({ error:'advance_already_recorded' }, 409);
+    }
+    throw error;
+  }
+  return response({ saved: entries.length }, 201);
 }
 
 async function changeStaffAccess(request, env, reviewer) {
@@ -1584,6 +1763,21 @@ function liffPage(env) {
   .staff-management button { justify-self: start; }
   .staff-management h3, .staff-archive h3 { margin: .55rem 0; }
   .staff-archive section { border-top: 1px solid #e5e6de; padding: .6rem 0; }
+  .advance-person { display:grid; grid-template-columns:minmax(0, 1fr) 7rem; gap:.7rem; align-items:center;
+    border-bottom:1px solid #e2e7de; padding:.35rem 0; overflow-wrap:anywhere; }
+  .advance-person input { min-width:0; width:100%; }
+  .admin-table-scroll { overflow-x: auto; margin: .65rem 0; }
+  .admin-table { width: 100%; min-width: 22rem; border-collapse: collapse; font-size: .86rem; }
+  .admin-table th, .admin-table td { padding: .4rem; text-align: start; border-bottom: 1px solid #dce6df; }
+  .admin-table thead th { background: #edf4ee; white-space: nowrap; }
+  .admin-table input, .admin-table select { margin: 0; min-width: 4rem; }
+  .admin-table input[type="checkbox"] { width: auto; min-width: 0; }
+  #shift-month-table th:nth-child(2) { white-space: nowrap; }
+  #shift-month-table input[type="time"] { width: 7rem; }
+  #shift-month-table [data-changed] { background: #f1f8ee; }
+  #shift-month-table [data-weekend] th { background: #f6f3e9; }
+  .leave-review-details { margin: .4rem 0; }
+  .leave-review-details p { margin: .35rem 0; }
   .staff-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
     gap: .75rem; min-height: 44px; padding: .75rem .9rem; cursor: pointer; list-style: none; }
   .staff-summary::-webkit-details-marker { display: none; }
@@ -1797,27 +1991,65 @@ function liffPage(env) {
   </section>
   <section class="card" id="leave-review" hidden>
     <h2>อนุมัติใบลา</h2>
+    <button id="leave-review-demo" type="button">ลองดูตัวอย่างใบลา</button>
     <p id="leave-review-status" role="status"></p>
+    <div id="leave-demo-result" role="status" hidden></div>
     <div id="leave-queue"></div>
   </section>
   <section class="card" id="shift-admin" hidden>
-    <h2>จัดตารางงานรายวัน</h2>
-    <p class="hint">เลือกพนักงานทดสอบก่อนประกาศกะ เวลาสิ้นสุดที่น้อยกว่าเวลาเริ่มจะนับเป็นวันถัดไป</p>
+    <h2>จัดตารางงานตามงวด</h2>
     <form id="shift-admin-form">
       <div class="field-grid">
         <label>พนักงาน <select name="employeeCode" required></select></label>
-        <label>สาขาที่ทำงาน <select name="branchId" required></select></label>
-        <label>วันที่ทำงาน <input name="workDate" type="date" required><output></output></label>
-        <label>ประเภท <select name="kind"><option value="shift">กะทำงาน</option><option value="off">วันหยุด</option></select></label>
+        <label>เดือนปิดรอบ <input name="month" type="month" required></label>
       </div>
-      <div class="field-grid" id="shift-time-fields">
-        <label>เริ่ม <input name="startTime" type="time" required></label>
-        <label>สิ้นสุด <input name="endTime" type="time" required></label>
-        <label>พัก (นาที) <input name="breakMinutes" type="number" min="0" max="1439" step="1" required></label>
-      </div>
-      <button type="submit" disabled>ประกาศให้พนักงานเห็น</button>
+      <button type="submit">เปิดตาราง</button>
     </form>
+    <div id="shift-month-editor" hidden>
+      <p id="shift-period-label"></p>
+      <div class="field-grid">
+        <label>แบบกะที่จะคัดลอก <select id="shift-copy-from"></select></label>
+        <button id="shift-copy-apply" type="button">ใช้กับวันที่ติ๊กไว้</button>
+      </div>
+      <p>แก้เวลาได้ทีละวัน หรือเลือกหลายวันแล้วคัดลอกกะพร้อมกัน เวลาสิ้นสุดที่น้อยกว่าเวลาเริ่มจะนับเป็นวันถัดไป</p>
+      <div class="admin-table-scroll"><table id="shift-month-table" class="admin-table">
+        <thead><tr><th scope="col">เลือก</th><th scope="col">วันที่</th><th scope="col">ประเภท</th><th scope="col">สาขา</th>
+        <th scope="col">เวลาเข้า</th><th scope="col">เวลาออก</th><th scope="col">พัก (นาที)</th></tr></thead><tbody id="shift-month-rows"></tbody>
+      </table></div>
+      <button id="shift-save-month" type="button" disabled>บันทึกและประกาศ</button>
+    </div>
     <p id="shift-admin-status" role="status"></p>
+  </section>
+  <section class="card" id="staff-expenses" hidden>
+    <h2>ค่าใช้จ่ายพนักงาน</h2>
+    <form id="staff-expenses-form">
+      <div class="field-grid">
+        <label>กลุ่ม <select name="group" required></select></label>
+        <label>สาขา <select name="branch" required></select></label>
+        <label>พนักงาน <select name="employee" required></select></label>
+        <label>รายการหัก <select name="category" required><option value="">เลือกรายการ</option>
+          <option value="medical">ค่าตรวจสุขภาพ</option><option value="uniform">ค่ายูนิฟอร์ม</option><option value="other">อื่น ๆ</option>
+        </select></label>
+        <label id="staff-expenses-note" hidden>ระบุรายการ <input name="note" maxlength="500"></label>
+        <label>วันที่ <input name="date" type="date" required><output></output></label>
+        <label>ยอด (บาท) <input name="amount" type="number" min="0.01" step="0.01" required></label>
+      </div>
+      <button type="submit">บันทึกรายการหัก</button>
+    </form>
+    <p id="staff-expenses-status" role="status"></p>
+  </section>
+  <section class="card" id="staff-advances" hidden>
+    <h2>เบิกเงินล่วงหน้า</h2>
+    <form id="staff-advances-form">
+      <label>วันที่เบิก <input name="date" type="date" required><output></output></label>
+      <label id="staff-finances-source" hidden>ชุดรายชื่อ <select name="source">
+        <option value="legacy">รายชื่อเดิม</option><option value="staging">บัญชีทดสอบ</option></select></label>
+      <div id="advance-period-totals"></div>
+      <p id="advance-draft-totals" role="status"></p>
+      <div id="advance-rows"></div>
+      <button type="submit">บันทึกยอดเบิกพร้อมกัน</button>
+    </form>
+    <p id="staff-advances-status" role="status"></p>
   </section>
   <section class="card" id="team-attendance" hidden>
     <h2>ข้อมูลการเข้างาน</h2>
@@ -2134,15 +2366,15 @@ const managerPages = [
     ['อนุมัติพนักงานใหม่', 'application-review', 'ตรวจใบสมัครและเอกสารแนบ'],
   ]],
   ['ตารางงานและการลา', [
-    ['จัดตารางงาน', 'shift-admin', 'ประกาศกะหรือวันหยุดรายวัน'],
+    ['จัดตารางงาน', 'shift-admin', 'จัดกะรายวันและคัดลอกกะหลายวันในงวดเดียว'],
     ['อนุมัติใบลา', 'leave-review', 'ตรวจคำขอลาที่ยังรออนุมัติ'],
+  ]],
+  ['ค่าใช้จ่ายและเงินเบิก', [
+    ['ค่าใช้จ่ายพนักงาน', 'staff-expenses', 'บันทึกรายการหักรายคน'],
+    ['เบิกเงินล่วงหน้า', 'staff-advances', 'กรอกยอดตามสาขาและบันทึกพร้อมกัน'],
   ]],
 ];
 const ownerPages = [
-  ['ค่าใช้จ่ายและเงินเบิก', [
-    ['ค่าใช้จ่ายพนักงาน', '', 'ค่าตรวจสุขภาพ ค่าเครื่องแบบ และวันครบหนึ่งปี'],
-    ['เบิกเงินล่วงหน้า', '', 'ยอดเบิก ยอดหัก และงวดผ่อน'],
-  ]],
   ['เงินเดือน', [
     ['รอบและสลิปเงินเดือน', '', 'ตรวจ ล็อก และเผยแพร่สลิปตามรอบ'],
   ]],
@@ -2163,6 +2395,74 @@ function leaveLine(row) {
   return leaveTypes[row.leave_type] + ' · ' + formatThaiDate(row.start_date) +
     (row.start_date === row.end_date ? '' : ' ถึง ' + formatThaiDate(row.end_date));
 }
+function leaveReviewDetails(row, currentYear) {
+  const section = document.createElement('div');
+  section.className = 'leave-review-details';
+  const name = [row.first_name, row.last_name].filter(Boolean).join(' ');
+  const heading = document.createElement('h3');
+  heading.textContent = [name, row.nickname, row.employee_code, row.branch_name].filter(Boolean).join(' · ');
+  const dates = document.createElement('p');
+  dates.textContent = leaveLine(row) + ' (' + (Math.round((Date.parse(row.end_date) - Date.parse(row.start_date)) / 86400000) + 1) + ' วันตามปฏิทิน)';
+  const reason = document.createElement('p');
+  reason.textContent = row.reason ? 'เหตุผลที่แจ้ง: ' + row.reason : 'ไม่ได้ระบุเหตุผล';
+  section.append(heading, dates, reason);
+  for (const year of [...new Set(row.usage.map(item => item.year))].sort((a, b) => a - b)) {
+    const table = document.createElement('table');
+    table.className = 'admin-table';
+    const caption = table.createCaption();
+    caption.textContent = 'สิทธิ์ลาปี ' + year + (year === currentYear ? ' (ปีนี้)' : '');
+    const header = table.createTHead().insertRow();
+    for (const text of ['ประเภท', 'อนุมัติแล้ว', 'สิทธิ์ทั้งหมด', 'คงเหลือ']) {
+      const cell = document.createElement('th');
+      cell.scope = 'col';
+      cell.textContent = text;
+      header.append(cell);
+    }
+    const tbody = table.createTBody();
+    for (const item of row.usage.filter(item => item.year === year)) {
+      const line = tbody.insertRow();
+      if (item.leave_type === row.leave_type) line.style.fontWeight = '700';
+      for (const text of [leaveTypes[item.leave_type], item.used_days + ' วัน',
+        item.granted_days == null ? 'ยังไม่ตั้ง' : item.granted_days + ' วัน',
+        item.granted_days == null ? '—' : (item.granted_days - item.used_days) + ' วัน']) {
+        line.insertCell().textContent = text;
+      }
+    }
+    const scroll = document.createElement('div');
+    scroll.className = 'admin-table-scroll';
+    scroll.append(table);
+    section.append(scroll);
+  }
+  return section;
+}
+
+document.getElementById('leave-review-demo').addEventListener('click', () => {
+  const preview = document.getElementById('leave-demo-result');
+  if (!preview.hidden) {
+    preview.hidden = true;
+    return;
+  }
+  const year = Number(thaiDate.formatToParts(new Date()).find(part => part.type === 'year').value);
+  const row = { first_name: 'พนักงานตัวอย่าง', employee_code: 'DEMO', branch_name: 'พิคมี ชิดลม',
+    leave_type: 'VACATION', start_date: year + '-12-14', end_date: year + '-12-15', reason: 'ธุระครอบครัว',
+    usage: [{year, leave_type:'SICK', used_days:2, granted_days:30},
+      {year, leave_type:'VACATION', used_days:3, granted_days:8}, {year, leave_type:'OTHER', used_days:0, granted_days:null}] };
+  const card = document.createElement('article');
+  card.className = 'card';
+  const note = document.createElement('p');
+  note.textContent = 'ตัวอย่างใบลาพักร้อน 2 วัน · ทดลองตัดสินใจได้โดยไม่บันทึก';
+  card.append(note, leaveReviewDetails(row, year));
+  for (const decision of ['อนุมัติ', 'ปฏิเสธ']) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = decision + 'ตัวอย่าง';
+    button.onclick = () => { note.textContent = 'ตัวอย่าง: ' + decision + 'แล้ว (ไม่ได้บันทึก)'; };
+    card.append(button);
+  }
+  preview.replaceChildren(card);
+  preview.hidden = false;
+});
+
 async function loadLeave(isReview) {
   const status = document.getElementById(isReview ? 'leave-review-status' : 'leave-status');
   const list = document.getElementById(isReview ? 'leave-queue' : 'leave-history');
@@ -2184,7 +2484,7 @@ async function loadLeave(isReview) {
       info.textContent = (isReview ? row.employee_code + ' · ' : '') + leaveLine(row) +
         (isReview ? ' · ' + row.reason : ' · ' + leaveStates[row.status] +
           (row.status === 'APPROVED' ? ' · ใช้สิทธิ์ ' + (row.charged_days + (row.charged_days_end_year ?? 0)) + ' วัน' : ''));
-      card.append(info);
+      card.append(isReview ? leaveReviewDetails(row, data.year) : info);
       const controls = isReview ? [['อนุมัติ', 'APPROVED'], ['ปฏิเสธ', 'REJECTED']] :
         ['PENDING', 'APPROVED'].includes(row.status) ? [['ยกเลิกคำขอ', 'CANCELLED']] : [];
       for (const [label, decision] of controls) {
@@ -2216,6 +2516,11 @@ async function loadLeave(isReview) {
           const input = document.createElement('input');
           input.type = 'number';
           input.min = '0';
+          const usage = row.usage.find(item => item.year === Number(year) && item.leave_type === row.leave_type);
+          const from = row.start_date > year + '-01-01' ? row.start_date : year + '-01-01';
+          const to = row.end_date < year + '-12-31' ? row.end_date : year + '-12-31';
+          const days = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+          if (usage?.granted_days != null) input.max = String(Math.max(0, Math.min(days, usage.granted_days - usage.used_days)));
           input.step = '1';
           input.required = true;
           label.append(input);
@@ -2245,75 +2550,361 @@ leaveForm.addEventListener('submit', async event => {
       'ส่งคำขอไม่ได้ กรุณาตรวจเหตุผลและช่วงวันในปีเดียวกัน';
   } finally { button.disabled = false; }
 });
+const staffExpenseForm = document.getElementById('staff-expenses-form');
+const staffAdvanceForm = document.getElementById('staff-advances-form');
+const financeLabels = { office:'ออฟฟิศ', pikmee:'พิคมี', cado:'คาโด้', retail:'พิคมี / คาโด้' };
+const baht = new Intl.NumberFormat('th-TH', { minimumFractionDigits:2, maximumFractionDigits:2 });
+let financeRoster = [];
+let financeReady = false;
+let financeBatches = new Map();
+
+function financePersonName(person) {
+  return (person.name ? person.name + ' · ' : '') + person.employee_code;
+}
+function financeOptions(select, placeholder, rows) {
+  select.replaceChildren(new Option(placeholder, ''), ...rows.map(([value, label]) => new Option(label, value)));
+}
+function refreshExpensePeople(resetBranch = false) {
+  const { group, branch, employee } = staffExpenseForm.elements;
+  const pool = financeRoster.filter(person => person.group === group.value);
+  if (resetBranch) {
+    const branches = new Map(pool.map(person => [person.branch_id, person.branch_name]));
+    financeOptions(branch, 'เลือกสาขา', [...branches]);
+    if (group.value === 'office' && branches.size === 1) branch.value = branches.keys().next().value;
+  }
+  financeOptions(employee, 'เลือกพนักงาน', pool.filter(person => person.branch_id === branch.value)
+    .map(person => [person.source + ':' + person.employee_code, financePersonName(person)]));
+}
+function advanceDraft() {
+  const rows = Array.from(document.querySelectorAll('#advance-rows input[data-employee-code]'));
+  const filled = rows.filter(input => input.value && input.valueAsNumber > 0);
+  const total = filled.reduce((sum, input) => sum + Math.round(input.valueAsNumber * 100), 0);
+  document.getElementById('advance-draft-totals').textContent = 'ยอดที่กำลังกรอก ' + filled.length + ' คน · ' + baht.format(total / 100) + ' บาท';
+  return filled;
+}
+function renderAdvanceRows() {
+  const source = staffAdvanceForm.elements.source.value;
+  const branches = new Map();
+  for (const person of financeRoster.filter(person => person.source === source)) {
+    if (!branches.has(person.branch_id)) branches.set(person.branch_id, { name:person.branch_name, people:[] });
+    branches.get(person.branch_id).people.push(person);
+  }
+  const cards = [];
+  for (const {name, people} of branches.values()) {
+    const card = document.createElement('section');
+    card.className = 'card';
+    const title = document.createElement('h3');
+    title.textContent = name;
+    card.append(title);
+    for (const person of people) {
+      const label = document.createElement('label');
+      label.className = 'advance-person';
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.step = '0.01';
+      input.min = '0.01';
+      input.placeholder = '0.00';
+      input.inputMode = 'decimal';
+      input.dataset.employeeCode = person.employee_code;
+      input.dataset.source = person.source;
+      input.addEventListener('input', advanceDraft);
+      label.append(financePersonName(person), input);
+      card.append(label);
+    }
+    cards.push(card);
+  }
+  document.getElementById('advance-rows').replaceChildren(...cards);
+  advanceDraft();
+}
+function renderAdvanceTotals(totals) {
+  const source = staffAdvanceForm.elements.source.value;
+  const rows = totals.map(period => {
+    const sum = period.sums.find(item => item.source === source);
+    const line = document.createElement('p');
+    line.textContent = financeLabels[period.group] + ' · ' + period.startDate + ' ถึง ' + period.endDate +
+      ' · บันทึกแล้ว ' + (sum?.people ?? 0) + ' คน · ' + baht.format((sum?.amount_satang ?? 0) / 100) + ' บาท';
+    return line;
+  });
+  document.getElementById('advance-period-totals').replaceChildren(...rows);
+}
+let advancePeriods = [];
+async function loadStaffFinances(panel, keepDraft = false) {
+  const isAdvance = panel === 'staff-advances';
+  const form = isAdvance ? staffAdvanceForm : staffExpenseForm;
+  const status = document.getElementById(panel + '-status');
+  form.querySelector('button[type="submit"]').disabled = true;
+  try {
+    const date = keepDraft ? form.elements.date.value : '';
+    const result = await fetch('/api/staging/staff-finances' + (date ? '?date=' + encodeURIComponent(date) : ''),
+      {headers:requestHeaders()});
+    if (!result.ok) throw new Error();
+    const data = await result.json();
+    financeReady = data.available;
+    form.elements.date.value = date || data.today;
+    financeRoster = data.people;
+    if (isAdvance) {
+      const hasLegacy = financeRoster.some(person => person.source === 'legacy');
+      document.getElementById('staff-finances-source').hidden = !hasLegacy;
+      if (!keepDraft) {
+        form.elements.source.value = hasLegacy ? 'legacy' : 'staging';
+        renderAdvanceRows();
+      }
+      advancePeriods = data.totals;
+      renderAdvanceTotals(financeReady ? advancePeriods : []);
+    } else {
+      financeOptions(form.elements.group, 'เลือกกลุ่ม', [...new Set(financeRoster.map(person => person.group))]
+        .map(group => [group, financeLabels[group]]));
+      refreshExpensePeople(true);
+    }
+    status.textContent = financeReady ? '' : 'ดูแบบฟอร์มได้ การบันทึกจะเปิดเมื่อฐานข้อมูลพร้อม';
+    form.querySelector('button[type="submit"]').disabled = !financeReady;
+  } catch {
+    status.textContent = 'โหลดข้อมูลไม่ได้ กรุณากลับเมนูแล้วลองอีกครั้ง';
+  }
+}
+staffExpenseForm.addEventListener('change', event => {
+  const {group, branch, category, note} = staffExpenseForm.elements;
+  if (event.target === group || event.target === branch) refreshExpensePeople(event.target === group);
+  if (event.target === category) {
+    document.getElementById('staff-expenses-note').hidden = category.value !== 'other';
+    note.required = category.value === 'other';
+  }
+});
+staffAdvanceForm.addEventListener('change', event => {
+  if (event.target.name === 'source') {
+    renderAdvanceRows();
+    renderAdvanceTotals(financeReady ? advancePeriods : []);
+  }
+  if (event.target.name === 'date') void loadStaffFinances('staff-advances', true);
+});
+async function saveStaffFinance(form, panel, body) {
+  const status = document.getElementById(panel + '-status');
+  const button = form.querySelector('button[type="submit"]');
+  const payload = JSON.stringify(body);
+  const previous = financeBatches.get(panel);
+  const batchId = previous?.payload === payload ? previous.batchId : crypto.randomUUID();
+  financeBatches.set(panel, { payload, batchId });
+  button.disabled = true;
+  try {
+    const result = await fetch('/api/staging/staff-finances', {method:'POST', headers:requestHeaders(),
+      body:JSON.stringify({...body, batchId})});
+    if (result.status === 409) {
+      status.textContent = 'มีพนักงานที่บันทึกยอดเบิกไว้แล้วในวันที่เลือก กรุณาตรวจรายการก่อนบันทึกใหม่';
+      return;
+    }
+    if (!result.ok) throw new Error();
+    financeBatches.delete(panel);
+    if (panel === 'staff-advances') {
+      renderAdvanceRows();
+      await loadStaffFinances(panel, true);
+    } else {
+      form.elements.amount.value = '';
+      form.elements.note.value = '';
+    }
+    status.textContent = 'บันทึกแล้ว ' + body.entries.length + ' รายการ';
+  } catch {
+    status.textContent = 'บันทึกไม่ได้ กรุณาตรวจรายการก่อนลองใหม่';
+  } finally {
+    button.disabled = !financeReady;
+  }
+}
+staffExpenseForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const {employee, category, note, amount, date} = staffExpenseForm.elements;
+  const [source, employeeCode] = employee.value.split(':');
+  if (!employeeCode) return;
+  void saveStaffFinance(staffExpenseForm, 'staff-expenses', {type:'expense', category:category.value,
+    note:category.value === 'other' ? note.value : '', date:date.value, entries:[{source, employeeCode, amount:amount.value}]});
+});
+staffAdvanceForm.addEventListener('submit', event => {
+  event.preventDefault();
+  const date = staffAdvanceForm.elements.date.value;
+  const entries = advanceDraft().map(input => ({source:input.dataset.source, employeeCode:input.dataset.employeeCode, amount:input.value}));
+  if (!entries.length) {
+    document.getElementById('staff-advances-status').textContent = 'กรอกยอดเบิกอย่างน้อยหนึ่งคน';
+    return;
+  }
+  void saveStaffFinance(staffAdvanceForm, 'staff-advances', {type:'advance', date, entries});
+});
+
 const shiftAdminForm = document.getElementById('shift-admin-form');
+const shiftEditor = document.getElementById('shift-month-editor');
+const shiftGrid = document.getElementById('shift-month-rows');
+const shiftCopy = document.getElementById('shift-copy-from');
+const shiftSave = document.getElementById('shift-save-month');
 let shiftEmployees = [];
 let shiftBranches = [];
-function updateShiftBranches() {
-  const fields = shiftAdminForm.elements;
-  const employee = shiftEmployees.find(item => item.employee_code === fields.employeeCode.value);
-  const branches = employee ? shiftBranches.filter(item =>
-    (item.branch_id === 'TEST-OFFICE') === (employee.payroll_group === 'office')) : [];
-  fields.branchId.replaceChildren(new Option('เลือกสาขา', ''), ...branches.map(item => new Option(item.name, item.branch_id)));
-  if (branches.some(item => item.branch_id === employee?.home_branch_id)) fields.branchId.value = employee.home_branch_id;
-  if (employee?.payroll_group === 'office') {
-    fields.startTime.value ||= '07:30';
-    fields.endTime.value ||= '16:30';
-    fields.breakMinutes.value ||= '60';
-  } else {
-    fields.startTime.value = fields.endTime.value = fields.breakMinutes.value = '';
-  }
-  shiftAdminForm.querySelector('button').disabled = !branches.length;
+let shiftRows = [];
+let shiftContext = null;
+const shiftClock = new Intl.DateTimeFormat('en-GB', { timeZone:'Asia/Bangkok', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+
+function shiftRowValue(row) {
+  const [kind, branchId, startTime, endTime, time] = row.fields.map(field => field.value);
+  return { workDate:row.date, expectedId:row.id, kind, branchId, startTime, endTime, breakMinutes: time === '' ? null : Number(time) };
 }
-shiftAdminForm.addEventListener('change', event => {
-  if (event.target.name === 'employeeCode') updateShiftBranches();
-  if (event.target.name !== 'kind') return;
-  const off = shiftAdminForm.elements.kind.value === 'off';
-  document.getElementById('shift-time-fields').hidden = off;
-  for (const name of ['startTime', 'endTime', 'breakMinutes']) shiftAdminForm.elements[name].disabled = off;
-});
+function updateShiftGrid() {
+  let count = 0;
+  for (const row of shiftRows) {
+    if (!row.fields) continue;
+    const kind = row.fields[0].value;
+    row.fields[1].disabled = kind === 'clear';
+    for (const field of row.fields.slice(2)) field.disabled = kind !== 'shift';
+    const value = shiftRowValue(row);
+    const changed = JSON.stringify(value) !== JSON.stringify(row.original) && (kind !== 'clear' || row.id);
+    row.element.toggleAttribute('data-changed', Boolean(changed));
+    if (changed) count++;
+  }
+  shiftSave.disabled = !count;
+  shiftSave.textContent = count ? 'บันทึกและประกาศ ' + count + ' วัน' : 'บันทึกและประกาศ';
+  const chosen = shiftCopy.value;
+  const options = shiftRows.filter(row => row.fields && row.fields[0].value !== 'clear').map(row =>
+    new Option(formatThaiDate(row.date) + ' · ' + (row.fields[0].value === 'off' ? 'วันหยุด' :
+      row.fields[2].value + '–' + row.fields[3].value), row.date));
+  if (shiftContext?.employee.payroll_group === 'office') options.unshift(new Option('กะออฟฟิศ 07:30–16:30', 'office'));
+  shiftCopy.replaceChildren(new Option('เลือกกะจากวันที่กรอกไว้', ''), ...options);
+  if (options.some(option => option.value === chosen)) shiftCopy.value = chosen;
+}
+
+function renderMonthlyShifts(data, employee) {
+  const branches = shiftBranches.filter(item => (item.branch_id === 'TEST-OFFICE') === (employee.payroll_group === 'office'));
+  shiftRows = [];
+  for (let day = Date.parse(data.startDate); day <= Date.parse(data.endDate); day += 86400000) {
+    const date = new Date(day).toISOString().slice(0, 10);
+    const saved = data.shifts.filter(shift => shift.work_date === date);
+    const element = document.createElement('tr');
+    const selected = document.createElement('input');
+    selected.type = 'checkbox';
+    selected.setAttribute('aria-label', 'เลือก ' + formatThaiDate(date));
+    element.insertCell().append(selected);
+    const heading = document.createElement('th');
+    heading.scope = 'row';
+    heading.textContent = formatThaiDate(date);
+    element.append(heading);
+    if ([0,6].includes(new Date(day).getUTCDay())) element.dataset.weekend = '';
+    const row = { date, id:saved[0]?.shift_id ?? null, element, selected };
+    shiftRows.push(row);
+    if (saved.length > 1) {
+      selected.disabled = true;
+      const cell = element.insertCell();
+      cell.colSpan = 5;
+      cell.textContent = 'มีหลายกะในวันเดียว: ' + saved.map(shift => shiftClock.format(shift.starts_at * 1000) +
+        '–' + shiftClock.format(shift.ends_at * 1000)).join(' / ');
+      continue;
+    }
+    const kind = document.createElement('select');
+    kind.append(new Option('ยังไม่จัด', 'clear'), new Option('กะทำงาน', 'shift'), new Option('วันหยุด', 'off'));
+    kind.value = saved[0]?.kind ?? 'clear';
+    const branch = document.createElement('select');
+    branch.append(...branches.map(item => new Option(item.name, item.branch_id)));
+    branch.value = saved[0]?.branch_id ?? employee.home_branch_id;
+    if (!branch.value && branches.length) branch.value = branches[0].branch_id;
+    const timeInputs = ['time','time','number'].map(type => {
+      const input = document.createElement('input');
+      input.type = type;
+      return input;
+    });
+    timeInputs[2].min = '0';
+    timeInputs[2].max = '1439';
+    if (saved[0]?.kind === 'shift') {
+      timeInputs[0].value = shiftClock.format(saved[0].starts_at * 1000);
+      timeInputs[1].value = shiftClock.format(saved[0].ends_at * 1000);
+      timeInputs[2].value = saved[0].break_minutes;
+    } else timeInputs[2].value = '0';
+    row.fields = [kind, branch, ...timeInputs];
+    row.original = shiftRowValue(row);
+    row.fields.forEach((field, index) => {
+      field.setAttribute('aria-label', ['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก', 'พัก (นาที)'][index] + ' ' + formatThaiDate(date));
+      field.addEventListener('change', updateShiftGrid);
+      element.insertCell().append(field);
+    });
+  }
+  shiftGrid.replaceChildren(...shiftRows.map(row => row.element));
+  document.getElementById('shift-period-label').textContent = formatThaiDate(data.startDate) + ' ถึง ' + formatThaiDate(data.endDate);
+  shiftEditor.hidden = false;
+  updateShiftGrid();
+}
+
 async function loadShiftAdmin() {
   const status = document.getElementById('shift-admin-status');
-  const employee = shiftAdminForm.elements.employeeCode;
-  shiftAdminForm.querySelector('button').disabled = true;
+  const { employeeCode, month } = shiftAdminForm.elements;
+  shiftEditor.hidden = true;
+  shiftContext = null;
   status.textContent = 'กำลังโหลดพนักงานและสาขา…';
   try {
     const result = await fetch('/api/staging/staff-directory', { headers: requestHeaders() });
     if (!result.ok) throw new Error();
-    const { employees, branches } = await result.json();
-    shiftEmployees = employees.filter(item => item.role === 'STAFF' && item.active);
-    shiftBranches = branches;
-    employee.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
+    const data = await result.json();
+    shiftEmployees = data.employees.filter(item => item.role === 'STAFF' && item.active);
+    shiftBranches = data.branches;
+    employeeCode.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
       [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '), item.employee_code]
         .filter(Boolean).join(' · '), item.employee_code)));
-    status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีพนักงานที่จัดตารางได้';
+    month.value = data.today.slice(0, 7);
+    status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีบัญชีพนักงานที่จัดตารางให้ได้';
   } catch {
-    shiftEmployees = [];
-    shiftBranches = [];
-    employee.replaceChildren(new Option('โหลดรายชื่อไม่ได้', ''));
     status.textContent = 'โหลดรายชื่อไม่ได้ กรุณากลับเมนูแล้วลองอีกครั้ง';
   }
-  updateShiftBranches();
 }
-shiftAdminForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const button = shiftAdminForm.querySelector('button');
+async function openShiftMonth() {
   const status = document.getElementById('shift-admin-status');
-  const data = Object.fromEntries(new FormData(shiftAdminForm));
-  data.breakMinutes = Number(data.breakMinutes);
-  button.disabled = true;
-  status.textContent = 'กำลังประกาศตาราง…';
+  const params = new URLSearchParams(new FormData(shiftAdminForm));
+  const employee = shiftEmployees.find(item => item.employee_code === params.get('employeeCode'));
+  if (!employee) return;
+  if (!shiftEditor.hidden && !shiftSave.disabled && !window.confirm('ตารางนี้มีการแก้ไข เปิดตารางใหม่โดยไม่บันทึกใช่ไหม?')) return;
+  shiftEditor.hidden = true;
+  shiftContext = null;
+  status.textContent = 'กำลังโหลดตาราง…';
   try {
-    const result = await fetch('/api/staging/publish-shift', {
-      method: 'POST', headers: requestHeaders(), body: JSON.stringify(data),
-    });
-    const { error } = await result.json();
-    status.textContent = result.ok ? 'ประกาศแล้ว · ' + formatThaiDate(data.workDate) :
-      error === 'shift_overlap' ? 'ช่วงเวลาทับกับตารางที่ประกาศแล้ว กรุณาตรวจวันและเวลา' :
-      'ประกาศไม่ได้ กรุณาตรวจสิทธิ์ สาขา และเวลาที่กรอก';
+    const result = await fetch('/api/staging/monthly-shifts?' + params, { headers: requestHeaders() });
+    if (!result.ok) throw new Error();
+    shiftContext = { employee, month:params.get('month') };
+    renderMonthlyShifts(await result.json(), employee);
+    status.textContent = '';
   } catch {
-    status.textContent = 'ติดต่อระบบไม่ได้ กรุณาตรวจตารางก่อนลองใหม่';
+    status.textContent = 'เปิดตารางไม่ได้ กรุณาลองใหม่';
+  }
+}
+shiftAdminForm.addEventListener('submit', event => { event.preventDefault(); void openShiftMonth(); });
+document.getElementById('shift-copy-apply').addEventListener('click', () => {
+  const status = document.getElementById('shift-admin-status');
+  const from = shiftRows.find(row => row.date === shiftCopy.value);
+  const values = shiftCopy.value === 'office' ? ['shift','TEST-OFFICE','07:30','16:30','60'] : from?.fields.map(field => field.value);
+  const selected = shiftRows.filter(row => row.fields && row.selected.checked && row !== from);
+  if (!values || !selected.length) {
+    status.textContent = 'เลือกแบบกะและติ๊กอย่างน้อยหนึ่งวันที่จะใส่กะ';
+    return;
+  }
+  for (const row of selected) for (const [index, value] of values.entries()) row.fields[index].value = value;
+  status.textContent = 'ใส่กะให้ ' + selected.length + ' วันแล้ว ตรวจเวลาและกดบันทึก';
+  updateShiftGrid();
+});
+shiftSave.addEventListener('click', async () => {
+  if (!shiftContext) return;
+  const status = document.getElementById('shift-admin-status');
+  const changes = shiftRows.filter(row => row.element.hasAttribute('data-changed')).map(shiftRowValue);
+  shiftSave.disabled = true;
+  status.textContent = 'กำลังบันทึกตาราง…';
+  try {
+    const result = await fetch('/api/staging/monthly-shifts', {
+      method:'POST', headers:requestHeaders(), body:JSON.stringify({ employeeCode:shiftContext.employee.employee_code,
+        month:shiftContext.month, changes }),
+    });
+    const data = await result.json();
+    if (!result.ok) {
+      status.textContent = data.error === 'shift_changed' ? 'ตารางเพิ่งถูกแก้จากอีกหน้าจอ กรุณาเปิดตารางใหม่' :
+        data.error === 'shift_overlap' ? 'กะทับกัน กรุณาตรวจเวลาและกะข้ามวัน' :
+        'กรุณาตรวจเวลาเข้า–ออกและเวลาพัก' + (data.workDate ? ' ของ ' + formatThaiDate(data.workDate) : '');
+      return;
+    }
+    const params = new URLSearchParams({ employeeCode:shiftContext.employee.employee_code, month:shiftContext.month });
+    const fresh = await fetch('/api/staging/monthly-shifts?' + params, { headers:requestHeaders() });
+    if (!fresh.ok) throw new Error();
+    renderMonthlyShifts(await fresh.json(), shiftContext.employee);
+    status.textContent = 'ประกาศตาราง ' + data.saved + ' วันแล้ว';
+  } catch {
+    status.textContent = 'ตรวจผลการบันทึกไม่ได้ กรุณาเปิดตารางใหม่เพื่อตรวจ';
   } finally {
-    button.disabled = false;
+    updateShiftGrid();
   }
 });
 async function loadMySchedule() {
@@ -2702,7 +3293,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   const title = document.getElementById('hr-menu-title');
   const scope = document.getElementById('hr-menu-scope');
   const back = document.getElementById('hr-menu-back');
-  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'attendance-export', 'shift-admin', 'leave-review']
+  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'attendance-export', 'shift-admin', 'leave-review', 'staff-expenses', 'staff-advances']
     .map(id => document.getElementById(id));
   const homeTitle = canManageStaff ? 'HR Admin Center' : 'ศูนย์พนักงาน';
   const officeExport = exportForm.querySelector('option[value="office"]');
@@ -2755,6 +3346,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
       target.scrollIntoView({block: 'start'});
       if (panel === 'attendance-history') void loadAttendanceHistory();
       if (panel === 'my-schedule') void loadMySchedule();
+      if (panel === 'staff-expenses' || panel === 'staff-advances') void loadStaffFinances(panel);
       if (panel === 'shift-admin') void loadShiftAdmin();
       if (panel === 'my-leave' || panel === 'leave-review') void loadLeave(panel === 'leave-review');
       if (panel === 'team-attendance') {
@@ -3805,6 +4397,8 @@ export default {
       ['GET /api/staging/application-review', 'application-list'],
       ['POST /api/staging/application-review', 'application-decision'],
       ['GET /api/staging/application-document', 'application-document'],
+      ['GET /api/staging/staff-finances', 'staff-finances'],
+      ['POST /api/staging/staff-finances', 'save-staff-finances'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
       ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],
       ['GET /api/staging/legacy-attendance-history', 'legacy-attendance-history'],
@@ -3814,6 +4408,8 @@ export default {
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
       ['GET /api/staging/attendance-history', 'attendance-history'],
       ['GET /api/staging/my-schedule', 'my-schedule'],
+      ['GET /api/staging/monthly-shifts', 'monthly-shifts'],
+      ['POST /api/staging/monthly-shifts', 'save-monthly-shifts'],
       ['POST /api/staging/publish-shift', 'publish-shift'],
       ['GET /api/staging/leave', 'leave-list'],
       ['POST /api/staging/leave', 'leave-submit'],
