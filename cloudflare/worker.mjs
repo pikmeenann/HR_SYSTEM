@@ -2164,7 +2164,6 @@ calendarForm.addEventListener('change', event => {
   if (event.target === group) month.value = '';
   setAttendanceFiltersVisible();
   const dateInput = teamAttendanceForm.elements.date;
-  dateInput.required = legacy;
   dateInput.value = '';
   dateInput.dispatchEvent(new Event('input'));
   document.getElementById('team-attendance-branch').disabled = true;
