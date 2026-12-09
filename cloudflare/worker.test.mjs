@@ -537,6 +537,35 @@ test('staging attendance persists exactly one event per action and recovers retr
   const fallbackContent = await fallbackWorkbook.text();
   assert.match(fallbackContent, /<sheet name="[^"]+"/);
   assert.doesNotMatch(fallbackContent, /<c r="F7" s="8"><v>/);
+
+  db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
+  const employeeChange = 'staff-change';
+  const date = (await (await api('staff-directory', 'owner-token')).json()).today;
+  const branch = 'TEST-P CL';
+  const transfer = { source:'staging', employeeCode:'TEST-001', kind:'temporary', branchId:branch, startDate:date, endDate:date };
+  assert.equal((await api(employeeChange, 'manager-token', transfer)).status, 403);
+  assert.equal((await api(employeeChange, 'owner-token', {...transfer, branchId:'invalid'})).status, 400);
+  assert.equal((await api(employeeChange, 'owner-token', transfer)).status, 201);
+  assert.equal((await api(employeeChange, 'owner-token', transfer)).status, 409);
+  const listedPerson = async () => (await (await api('staff-directory', 'owner-token')).json()).employees
+    .find(person => person.employee_code === 'TEST-001');
+  assert.equal((await listedPerson()).home_branch_id, branch);
+  assert.equal(db.prepare("SELECT home_branch_id FROM employees WHERE employee_code='TEST-001'").get().home_branch_id, 'TEST-OFFICE');
+  assert.equal((await api(employeeChange, 'owner-token', {...transfer, kind:'permanent'})).status, 201);
+  assert.equal((await listedPerson()).temporary, undefined);
+  assert.equal(db.prepare("SELECT payroll_group FROM employees WHERE employee_code='TEST-001'").get().payroll_group, 'retail');
+  const resign = { source:'legacy', employeeCode:'LEGACY-1', kind:'resignation', startDate:date, reason:'อื่น ๆ' };
+  assert.equal((await api(employeeChange, 'owner-token', resign)).status, 400);
+  const recorded = await api(employeeChange, 'owner-token', {...resign, note:'เหตุผลที่แจ้ง'});
+  assert.equal(recorded.status, 201, await recorded.text());
+  assert.equal((await listedPerson()).active, 0);
+  assert.equal((await api('attendance-history', 'test-token')).status, 403);
+  assert.equal((await api('staff-access', 'owner-token', {employeeCode:'TEST-001',active:true})).status, 409);
+  const roster = (await (await api('staff-directory', 'owner-token')).json()).legacyEmployees;
+  assert.equal(roster.find(person => person.employee_code === 'LEGACY-1').resignation.reason, 'อื่น ๆ');
+  const retailDirectory = (await (await api('staff-directory', 'manager-token')).json()).employees;
+  assert.ok(retailDirectory.every(person => !Object.hasOwn(person, 'resignation')));
+
 });
 
 test('the welcome follows device and saved language while keeping the employee team', async () => {
