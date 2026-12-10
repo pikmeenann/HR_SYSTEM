@@ -79,7 +79,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec(readFileSync(new URL('./migrations/0001_attendance_foundation.sql', import.meta.url), 'utf8'));
-  db.exec("INSERT INTO database_environment VALUES(1,'staging'); INSERT INTO branches (branch_id,name) VALUES('TEST-OFFICE','Test'); INSERT INTO employees VALUES('TEST-001','mock-line','office','STAFF','TEST-OFFICE',1)");
+  db.exec("INSERT INTO database_environment VALUES(1,'staging'); INSERT INTO branches (branch_id,name) VALUES('TEST-OFFICE','Test'); INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-001','mock-line','office','STAFF','TEST-OFFICE',1)");
   db.exec(readFileSync(new URL('./migrations/0003_staging_attendance_evidence.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0004_checkout_requests.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0005_employee_applications.sql', import.meta.url), 'utf8'));
@@ -90,8 +90,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0010_leave_across_years.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0011_staff_access_history.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0012_attendance_adjustments.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0017_leave_approval_routing.sql',import.meta.url),'utf8'));
   db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
-  db.exec("INSERT INTO employees VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
+  db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
     LINE_LOGIN_CHANNEL_ID: '1234',
@@ -341,7 +342,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match((await birthdayResult.json()).appreciation.occasions[0], /สุขสันต์วันเกิด/);
   db.exec("UPDATE employee_applications SET birthday_greeting = 0 WHERE line_user_id = 'applicant-line'");
   assert.deepEqual((await (await applicantCheckIn()).json()).appreciation.occasions, []);
-  db.exec("INSERT INTO employees VALUES('TEST-RETAIL','retail-line','retail','STAFF','TEST-P CL',1)");
+  db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-RETAIL','retail-line','retail','STAFF','TEST-P CL',1)");
   const retailSchedule = await (await api('my-schedule?month=2026-12', 'retail-token')).json();
   assert.equal(retailSchedule.days[0].workDate, '2026-11-21');
   assert.equal(retailSchedule.days.at(-1).workDate, '2026-12-20');
@@ -539,7 +540,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.match(fallbackContent, /<sheet name="[^"]+"/);
   assert.doesNotMatch(fallbackContent, /<c r="F7" s="8"><v>/);
 
-  db.exec(`INSERT INTO employees VALUES('TEST-MANAGER-2','manager-two-line','retail','MANAGER','TEST-OFFICE',1);
+  db.exec(`INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-MANAGER-2','manager-two-line','retail','MANAGER','TEST-OFFICE',1);
     UPDATE branches SET latitude=13.74, longitude=100.54, radius_m=300 WHERE branch_id='TEST-P CL';
     UPDATE branches SET latitude=13.93, longitude=100.63, radius_m=300 WHERE branch_id='TEST-P LP';
     INSERT INTO leave_entitlements VALUES ('TEST-MANAGER', 'VACATION', 2026, 6), ('TEST-RETAIL', 'VACATION', 2026, 6)`);
@@ -633,6 +634,14 @@ test('staging attendance persists exactly one event per action and recovers retr
   const officeLeaveQueue = (await (await api('leave-review','office-lead-token')).json()).requests;
   assert.ok(officeLeaveQueue.some(row => row.employee_code === 'TEST-001'));
   assert.ok(officeLeaveQueue.every(row => !row.employee_code.startsWith('TEST-MANAGER')));
+  const ownerOnlyLeave = officeLeaveQueue.find(row => row.employee_code === 'TEST-001');
+  assert.equal((await api('set-leave-approver','office-lead-token',{employeeCode:'TEST-001',ownerOnly:true})).status,403);
+  assert.equal((await api('set-leave-approver','owner-token',{employeeCode:'TEST-001',ownerOnly:true})).status,200);
+  assert.ok((await (await api('leave-review','office-lead-token')).json()).requests.every(row => row.request_id !== ownerOnlyLeave.request_id));
+  assert.ok((await (await api('leave-review','owner-token')).json()).requests.some(row => row.request_id === ownerOnlyLeave.request_id));
+  assert.equal((await api('leave-review','office-lead-token',{id:ownerOnlyLeave.request_id,decision:'REJECTED'})).status,409);
+  assert.equal((await api('set-leave-approver','owner-token',{employeeCode:'TEST-001',ownerOnly:false})).status,200);
+  assert.ok((await (await api('leave-review','office-lead-token')).json()).requests.some(row => row.request_id === ownerOnlyLeave.request_id));
   db.exec(readFileSync(new URL('./migrations/0015_profile_changes.sql',import.meta.url),'utf8'));
   const self = async () => (await (await api('my-profile','office-lead-token')).json());
   assert.equal((await self()).profile.first_name,'Office');

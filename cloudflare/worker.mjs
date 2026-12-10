@@ -101,6 +101,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
   if (operation === 'staff-change') return changeStaffEmployment(request, env, employee, identity.sub);
+  if (operation === 'set-leave-approver') return setLeaveApprover(request, env, employee);
   if (operation === 'promote-office-manager') return promoteOfficeManager(request, env, employee);
   if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
@@ -490,7 +491,7 @@ async function manageLeave(request, env, viewer, operation) {
       FROM leave_requests r JOIN employees e ON e.employee_code=r.employee_code
       JOIN branches b ON b.branch_id=e.home_branch_id
       LEFT JOIN employee_applications a ON e.employee_code='TEST-APP-' || a.application_id
-      WHERE r.status='PENDING' AND e.employee_code GLOB 'TEST-*' AND (?='all' OR (e.payroll_group=? AND e.role='STAFF'))
+      WHERE r.status='PENDING' AND e.employee_code GLOB 'TEST-*' AND (?='all' OR (e.payroll_group=? AND e.role='STAFF' AND (e.payroll_group<>'office' OR e.leave_owner_only=0)))
       ORDER BY r.submitted_at LIMIT 100
     ), years AS (
       SELECT request_id, employee_code, ? AS leave_year FROM pending
@@ -544,7 +545,7 @@ async function manageLeave(request, env, viewer, operation) {
     FROM input
     WHERE target.request_id = ? AND target.status = 'PENDING'
       AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = target.employee_code
-        AND e.employee_code GLOB 'TEST-*' AND (?='all' OR (e.payroll_group=? AND e.role='STAFF')))
+        AND e.employee_code GLOB 'TEST-*' AND (?='all' OR (e.payroll_group=? AND e.role='STAFF' AND (e.payroll_group<>'office' OR e.leave_owner_only=0))))
       AND (decision = 'REJECTED' OR (
         (end_charge IS NOT NULL) = (substr(target.start_date,1,4) <> substr(target.end_date,1,4))
         AND first_charge <= julianday(min(target.end_date, substr(target.start_date,1,4) || '-12-31'))
@@ -1110,7 +1111,7 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
   if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
   const { results } = await env.HR_DB.prepare(
     'SELECT e.employee_code, e.payroll_group, e.role, e.active, e.home_branch_id, b.name AS branch_name, ' +
-    'a.first_name, a.last_name, a.nickname FROM employees e JOIN branches b ON b.branch_id = e.home_branch_id ' +
+    'a.first_name, a.last_name, a.nickname, e.leave_owner_only FROM employees e JOIN branches b ON b.branch_id = e.home_branch_id ' +
     "LEFT JOIN employee_applications a ON e.employee_code = 'TEST-APP-' || a.application_id " +
     "WHERE e.employee_code GLOB 'TEST-*' AND e.home_branch_id GLOB 'TEST-*' " +
     "AND (?='all' OR (e.payroll_group=? AND e.role='STAFF')) " +
@@ -1138,7 +1139,7 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
     account_code: accountCodes.get(person.employee_code) })), changes, today, 'legacy');
   // Restrict management history to owners, including reasons and notes.
   const limited = rows => reviewer.role === 'OWNER' ? rows : rows.map(
-    ({ history, resignation, temporary, permanent, scheduledPermanent, ...person }) => person);
+    ({ history, resignation, temporary, permanent, scheduledPermanent, leave_owner_only, ...person }) => person);
   return response({ employees: limited(accounts), legacyEmployees: limited(roster), branches, today, staffResignationReasons,
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
 }
@@ -1220,6 +1221,19 @@ async function staffFinances(request, env, viewer, subject, operation) {
     throw error;
   }
   return response({ saved: entries.length }, 201);
+}
+
+async function setLeaveApprover(request, env, reviewer) {
+  if (env.HR_ENVIRONMENT !== 'staging' || reviewer.role !== 'OWNER' || !canManageTestStaff(env, reviewer)) {
+    return response({error:'review_access_required'},403);
+  }
+  const { employeeCode, ownerOnly } = await request.json().catch(() => null) ?? {};
+  if (typeof employeeCode !== 'string' || !employeeCode.startsWith('TEST-') || employeeCode.length > 100 ||
+      typeof ownerOnly !== 'boolean') return response({error:'invalid_leave_approver'},400);
+  const result = await env.HR_DB.prepare(`UPDATE employees SET leave_owner_only=?
+    WHERE employee_code=? AND active=1 AND role='STAFF' AND payroll_group='office' AND home_branch_id='TEST-OFFICE'`)
+    .bind(Number(ownerOnly),employeeCode).run();
+  return result.meta.changes ? response({ownerOnly}) : response({error:'leave_approver_conflict'},409);
 }
 
 async function promoteOfficeManager(request, env, reviewer) {
@@ -4481,6 +4495,35 @@ function renderStaffList() {
     row.append(profile);
     if (!legacy && canChangeStaffAccess && person.active && person.role === 'STAFF' &&
       person.payroll_group === 'office' && person.home_branch_id === 'TEST-OFFICE') {
+      const approvalLabel = document.createElement('label');
+      approvalLabel.append('ผู้อนุมัติวันลา');
+      const approval = document.createElement('select');
+      approval.append(new Option('หัวหน้าออฟฟิศหรือเจ้าของ','team'), new Option('เจ้าของเท่านั้น','owner'));
+      approval.value = person.leave_owner_only ? 'owner' : 'team';
+      approvalLabel.append(approval);
+      const saveApprover = document.createElement('button');
+      saveApprover.type = 'button';
+      saveApprover.textContent = 'บันทึกผู้อนุมัติวันลา';
+      saveApprover.onclick = async () => {
+        saveApprover.disabled = approval.disabled = true;
+        try {
+          const result = await fetch('/api/staging/set-leave-approver', {
+            method:'POST', headers:requestHeaders(),
+            body:JSON.stringify({employeeCode:person.employee_code,ownerOnly:approval.value === 'owner'}),
+          });
+          if (!result.ok) throw new Error();
+          person.leave_owner_only = Number(approval.value === 'owner');
+          staffStatus.textContent = 'บันทึกผู้อนุมัติวันลาแล้ว';
+        } catch {
+          staffStatus.textContent = 'บันทึกผู้อนุมัติวันลาไม่ได้ กรุณาลองใหม่';
+        } finally {
+          saveApprover.disabled = approval.disabled = false;
+        }
+      };
+      const approvalGroup = document.createElement('div');
+      approvalGroup.className = 'staff-management';
+      approvalGroup.append(approvalLabel,saveApprover);
+      body.append(approvalGroup);
       const promote = document.createElement('button');
       promote.type = 'button';
       promote.textContent = 'แต่งตั้งเป็นหัวหน้าออฟฟิศ';
@@ -5118,6 +5161,7 @@ export default {
       ['GET /api/staging/legacy-attendance-history', 'legacy-attendance-history'],
       ['GET /api/staging/staff-attendance-photo', 'staff-attendance-photo'],
       ['POST /api/staging/staff-change', 'staff-change'],
+      ['POST /api/staging/set-leave-approver', 'set-leave-approver'],
       ['POST /api/staging/promote-office-manager', 'promote-office-manager'],
       ['POST /api/staging/staff-access', 'staff-access'],
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
