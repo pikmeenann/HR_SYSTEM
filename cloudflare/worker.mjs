@@ -2237,6 +2237,14 @@ function liffPage(env, previewPage = null) {
       <button type="button" id="manager-admin" hidden>HR Admin Center</button>
     </nav>
   </section>
+  <section class="card" id="owner-view-switcher" hidden>
+    <label>มุมมองที่ต้องการตรวจ <select id="owner-view-select">
+      <option value="owner">เจ้าของ</option><option value="retail">หัวหน้าหน้าร้าน</option>
+      <option value="office">หัวหน้าออฟฟิศ</option><option value="staff">พนักงาน</option>
+    </select></label>
+    <p id="owner-view-hint" class="hint" hidden>ตัวอย่างหน้าตาและเมนูตามบทบาท หน้านี้ไม่โหลดข้อมูลพนักงานจริง</p>
+  </section>
+  <section id="owner-view-preview" hidden></section>
   <nav class="card" id="hr-menu" aria-label="เมนู HR" hidden>
     <h2 id="hr-menu-title"></h2>
     <p class="hint" id="hr-menu-scope" hidden></p>
@@ -3945,10 +3953,111 @@ async function loadLegacyRoster() {
   }
 }
 
+function managementMenuGroups(role) {
+  return role === 'OWNER' ? managerPages.concat(ownerPages) : managerPages.map(([label, pages]) =>
+    [label, pages.filter(([, panel]) => panel !== 'attendance-export')]);
+}
+
+function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
+  const switcher = document.getElementById('owner-view-switcher');
+  switcher.hidden = employee.role !== 'OWNER' || !canManageStaff;
+  if (switcher.hidden) return;
+  const select = document.getElementById('owner-view-select');
+  if (!select.options) return;
+  const hint = document.getElementById('owner-view-hint');
+  const preview = document.getElementById('owner-view-preview');
+  const menu = document.getElementById('hr-menu');
+  const templates = new Map(managementMenuGroups('MANAGER').flatMap(([, pages]) =>
+    pages.map(([name,panel]) => [panel,{name,node:document.getElementById(panel).cloneNode(true)}])));
+  const button = (text, click) => {
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.textContent = text;
+    item.onclick = click;
+    return item;
+  };
+  const card = title => {
+    const section = document.createElement('section');
+    section.className = 'card';
+    const heading = document.createElement('h2');
+    heading.textContent = title;
+    section.append(heading);
+    return section;
+  };
+  select.value = 'owner';
+  select.onchange = () => {
+    renderHrMenu(employee,canManageStaff,canPreviewRoster);
+    const role = select.value;
+    preview.replaceChildren();
+    hint.hidden = preview.hidden = role === 'owner';
+    menu.hidden = role !== 'owner';
+    if (role === 'owner') return;
+    const manager = role !== 'staff';
+    const summary = role === 'office' ? 'หัวหน้าออฟฟิศ · ดูเฉพาะออฟฟิศ' : role === 'retail'
+      ? 'หัวหน้าหน้าร้าน · ดูเฉพาะพิคมีและคาโด้' : 'พนักงาน · ดูข้อมูลของตัวเอง';
+    function showClock() {
+      const panel = card('ลงเวลาเข้า–ออก');
+      const subtitle = document.createElement('p');
+      subtitle.textContent = summary;
+      const actions = document.createElement('div');
+      actions.className = 'actions clock-actions';
+      const message = document.createElement('p');
+      message.setAttribute('role','status');
+      actions.append(button(uiText('เช็กอิน'), () => { message.textContent = 'ตัวอย่าง: เช็กอินสำเร็จ 🍊'; }),
+        button(uiText('เช็กเอาต์'), () => { message.textContent = 'ตัวอย่าง: เช็กเอาต์สำเร็จ เดินทางกลับปลอดภัย 🌿'; }));
+      const personal = document.createElement('div');
+      personal.className = 'actions';
+      personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open('/preview/profile','_blank','noopener')));
+      if (manager) personal.append(button('HR Admin Center',showManagerMenu));
+      panel.append(subtitle,actions,message,personal);
+      preview.replaceChildren(panel);
+    }
+    function showManagerMenu() {
+      const panel = card('HR Admin Center');
+      const subtitle = document.createElement('p');
+      subtitle.textContent = summary;
+      panel.append(subtitle);
+      for (const [label,pages] of managementMenuGroups('MANAGER')) {
+        const group = document.createElement('section');
+        group.className = 'menu-group';
+        const heading = document.createElement('h3');
+        heading.textContent = uiText(label);
+        const grid = document.createElement('div');
+        grid.className = 'actions';
+        for (const [name,id] of pages) {
+          const tile = button(uiText(name), () => {
+            const detail = templates.get(id).node.cloneNode(true);
+            detail.hidden = false;
+            detail.inert = true;
+            detail.removeAttribute('id');
+            for (const element of detail.querySelectorAll('[id]')) element.removeAttribute('id');
+            if (id === 'team-attendance') {
+              const filter = detail.querySelector('[name="group"]');
+              if (filter) {
+                for (const option of Array.from(filter.options)) {
+                  if ((option.value === 'office') !== (role === 'office')) option.remove();
+                }
+              }
+            }
+            const controls = card('ตัวอย่าง · ' + uiText(templates.get(id).name));
+            controls.append(button('กลับหน้า Admin Center',showManagerMenu));
+            preview.replaceChildren(controls,detail);
+          });
+          tile.className = 'menu-tile';
+          grid.append(tile);
+        }
+        group.append(heading,grid);
+        panel.append(group);
+      }
+      panel.append(button('กลับหน้าลงเวลา',showClock));
+      preview.replaceChildren(panel);
+    }
+    showClock();
+  };
+}
+
 function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
-  const groups = canManageStaff ?
-    (employee.role === 'OWNER' ? managerPages.concat(ownerPages) : managerPages.map(([label, pages]) =>
-      [label, pages.filter(([, panel]) => panel !== 'attendance-export')])) : [];
+  const groups = canManageStaff ? managementMenuGroups(employee.role) : [];
   const manager = employee.role === 'MANAGER' && canManageStaff;
   if (canPreviewRoster && employee.role !== 'OWNER' && !manager) groups.push(['ตรวจข้อมูลเดิม', [
     ['รายชื่อพนักงานชุดเดิม', 'legacy-roster-preview', 'ทุกสาขาในไฟล์เดิม'],
@@ -5098,6 +5207,7 @@ async function checkAccount(startLogin = false) {
         renderWorkday(officeSchedule, latestAttendance);
       }
       renderHrMenu(employee, canManageStaff, canPreviewRoster);
+      configureOwnerViews(employee, canManageStaff, canPreviewRoster);
       button.hidden = true;
       status.textContent = 'ยืนยันบัญชี HR for Allสำเร็จ';
     }
