@@ -667,6 +667,16 @@ test('staging attendance persists exactly one event per action and recovers retr
     assert.ok(calendar.people.every(row => !row.employee_code.startsWith('PRIVATE-')));
     assert.ok(calendar.daily.every(row => !row.employee_code.startsWith('PRIVATE-')));
   }
+  const leadShift = {employeeCode:lead.employee_code, month:'2026-12', changes:[
+    {workDate:'2026-12-22',kind:'shift',expectedId:null,branchId:'TEST-OFFICE',startTime:'07:30',endTime:'16:30',breakMinutes:60},
+  ]};
+  assert.equal((await api('monthly-shifts','office-lead-token',leadShift)).status,404);
+  assert.equal((await api('monthly-shifts','manager-token',leadShift)).status,404);
+  assert.equal((await api('monthly-shifts','owner-token',{...leadShift,employeeCode:'TEST-OWNER'})).status,404);
+  const scheduledLead = await api('monthly-shifts','owner-token',leadShift);
+  assert.equal(scheduledLead.status,200,await scheduledLead.text());
+  assert.equal((await (await api('my-schedule','office-lead-token')).json()).days
+    .find(day => day.workDate === '2026-12-22').kind,'published');
   const limitedSchedule = await (await api('my-schedule','office-lead-token')).json();
   assert.deepEqual(limitedSchedule.allowed,['2026-12','2026-11']);
   assert.equal((await api('my-schedule?month=2026-10','office-lead-token')).status,400);

@@ -379,8 +379,9 @@ async function monthlyShifts(request, env, reviewer, operation, subject) {
     if (target && reviewer.role !== 'OWNER' && reviewer.payroll_group !== target.payroll_group) target = null;
   } else {
     target = await db.prepare(`SELECT payroll_group FROM employees WHERE employee_code=? AND active=1
-    AND role='STAFF' AND employee_code GLOB 'TEST-*' AND ? IN ('all',payroll_group)`)
-    .bind(employeeCode, managementScope(reviewer)).first();
+    AND employee_code GLOB 'TEST-*' AND ? IN ('all',payroll_group)
+    AND (role='STAFF' OR (?=1 AND role='MANAGER' AND payroll_group='office'))`)
+    .bind(employeeCode, managementScope(reviewer), Number(reviewer.role === 'OWNER')).first();
   }
   if (!target) return response({ error: 'shift_target_unavailable' }, 404);
   const { startDate, endDate } = payrollWindow(target.payroll_group, month + '-01');
@@ -420,13 +421,13 @@ async function monthlyShifts(request, env, reviewer, operation, subject) {
       db.prepare(shiftInput + ` INSERT INTO ${table}
         SELECT NULL, e.employee_code, e.home_branch_id, '', 'off', 0, 1, 0, ?
         FROM ${legacy ? "(SELECT employee_code,'TEST-OFFICE' AS home_branch_id,active,'STAFF' AS role,? AS payroll_group FROM legacy_roster_preview)" : 'employees'} e
-        WHERE e.employee_code=? AND (e.active<>1 OR e.role<>'STAFF' OR e.payroll_group<>?
+        WHERE e.employee_code=? AND (e.active<>1 OR (e.role<>'STAFF' AND NOT (?=1 AND e.role='MANAGER' AND e.payroll_group='office')) OR e.payroll_group<>?
           OR EXISTS (SELECT 1 FROM input i WHERE
             (SELECT count(*) FROM ${table} p WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date)
               <> CASE WHEN i.old_id IS NULL THEN 0 ELSE 1 END
             OR (i.old_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${table} p
               WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date AND p.shift_id=i.old_id))))`)
-        .bind(payload, reviewer.employee_code, ...(legacy ? [target.payroll_group] : []), employeeCode, target.payroll_group),
+        .bind(payload, reviewer.employee_code, ...(legacy ? [target.payroll_group] : []), employeeCode, Number(reviewer.role === 'OWNER'), target.payroll_group),
       db.prepare(shiftInput + ` DELETE FROM ${table} WHERE employee_code=? AND shift_id IN (SELECT old_id FROM input)`)
         .bind(payload, employeeCode),
       db.prepare(shiftInput + ` INSERT INTO ${table}
@@ -3453,7 +3454,9 @@ async function loadShiftAdmin() {
     if (!result.ok) throw new Error();
     const data = await result.json();
     shiftEmployees = [
-      ...data.employees.filter(item => item.role === 'STAFF' && item.active).map(item => ({...item, source:'staging'})),
+      ...data.employees.filter(item => item.active && (item.role === 'STAFF' ||
+        (data.canChangeAccess && item.role === 'MANAGER' && item.payroll_group === 'office')))
+        .map(item => ({...item, source:'staging'})),
       ...data.legacyEmployees.filter(item => item.active).map(item => ({ ...item, source:'legacy',
         payroll_group:staffGroupKey(item.home_branch_id) === 'OFFICE' ? 'office' : 'retail',
         home_branch_id:'TEST-' + staffGroupKey(item.home_branch_id),
@@ -3461,7 +3464,8 @@ async function loadShiftAdmin() {
     ];
     shiftBranches = data.branches;
     employeeCode.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
-      [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '), item.employee_code]
+      [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '),
+        item.role === 'MANAGER' ? 'หัวหน้าออฟฟิศ' : '', item.employee_code]
         .filter(Boolean).join(' · '), item.source + ':' + item.employee_code)));
     month.value = data.today.slice(0, 7);
     status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีบัญชีพนักงานที่จัดตารางให้ได้';
