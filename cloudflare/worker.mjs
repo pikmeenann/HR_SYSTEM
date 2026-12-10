@@ -66,6 +66,7 @@ async function readMyEmployee(request, env, operation) {
     if (applied.meta.changes !== 1) return response({ error: 'invalid_or_used_invite' }, 409);
   }
 
+  if (env.HR_ENVIRONMENT === 'staging') await applyDueStaffTransfers(env.HR_DB);
   const employee = await env.HR_DB.prepare(
     'SELECT employee_code, payroll_group, role, home_branch_id FROM employees WHERE line_user_id = ? AND active = 1'
   ).bind(identity.sub).first();
@@ -87,7 +88,7 @@ async function readMyEmployee(request, env, operation) {
   if (['self-profile','profile-submit','profile-queue','profile-decision'].includes(operation)) return employeeProfile(request, env, employee, identity.sub, operation);
   if (operation === 'my-schedule') return readMySchedule(request, env.HR_DB, employee);
   if (operation?.startsWith('attendance-adjustment-')) return attendanceAdjustments(request, env, employee, identity.sub, operation);
-  if (operation === 'monthly-shifts' || operation === 'save-monthly-shifts') return monthlyShifts(request, env, employee, operation);
+  if (operation === 'monthly-shifts' || operation === 'save-monthly-shifts') return monthlyShifts(request, env, employee, operation, identity.sub);
   if (operation === 'publish-shift') return publishShift(request, env, employee);
   if (operation?.startsWith('leave-')) return manageLeave(request, env, employee, operation);
   if (operation === 'team-attendance') return teamAttendance(request, env, employee, identity.sub);
@@ -95,7 +96,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'team-attendance-calendar') return teamAttendanceCalendar(request, env, employee, identity.sub);
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee, identity.sub);
   if (operation === 'staff-finances' || operation === 'save-staff-finances') return staffFinances(request, env, employee, identity.sub, operation);
-  if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub);
+  if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub, new URL(request.url).searchParams.get('purpose') === 'shifts');
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
@@ -236,6 +237,10 @@ async function canPreviewLegacyRoster(env, employee, subject) {
   return reviewer?.allowed === 1;
 }
 
+async function legacyShiftsAvailable(db) {
+  return (await db.prepare("SELECT 1 AS available FROM sqlite_schema WHERE type='table' AND name='legacy_published_shifts'").first())?.available === 1;
+}
+
 async function readMySchedule(request, db, employee) {
   if (!['STAFF','MANAGER'].includes(employee.role) || !employee.employee_code.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
@@ -255,6 +260,18 @@ async function readMySchedule(request, db, employee) {
     'FROM published_shifts s JOIN branches b ON b.branch_id = s.branch_id ' +
     'WHERE s.employee_code = ? AND s.work_date BETWEEN ? AND ? ORDER BY s.starts_at'
   ).bind(employee.employee_code, startDate, endDate).all();
+  if (await legacyShiftsAvailable(db) && await hasArchivedEmployeeMaster(db)) {
+    const { results: matches } = await db.prepare(`SELECT a.employee_code FROM legacy_archive_Employee_Master a
+      JOIN employees e ON e.line_user_id=a.line_uid WHERE e.employee_code=? LIMIT 2`).bind(employee.employee_code).all();
+    if (matches.length === 1) {
+      const archived = await db.prepare(`SELECT s.work_date,s.kind,s.starts_at,s.ends_at,s.break_minutes,b.name AS branch_name
+        FROM legacy_published_shifts s JOIN branches b ON b.branch_id=s.branch_id
+        WHERE s.employee_code=? AND s.work_date BETWEEN ? AND ? ORDER BY s.starts_at`)
+        .bind(matches[0].employee_code,startDate,endDate).all();
+      const accountDates = new Set(results.map(row => row.work_date));
+      results.push(...archived.results.filter(row => !accountDates.has(row.work_date)));
+    }
+  }
   const published = new Map();
   for (const row of results) {
     if (!published.has(row.work_date)) published.set(row.work_date, []);
@@ -340,24 +357,36 @@ async function publishShift(request, env, reviewer) {
   return response({ shiftId: id }, 201);
 }
 
-async function monthlyShifts(request, env, reviewer, operation) {
+async function monthlyShifts(request, env, reviewer, operation, subject) {
   if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
   const saving = operation === 'save-monthly-shifts';
   const data = saving ? await request.json().catch(() => null) : Object.fromEntries(new URL(request.url).searchParams);
-  const { month, employeeCode, changes } = data ?? {};
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month ?? '') || typeof employeeCode !== 'string' ||
+  const { month, employeeCode, changes, source = 'staging' } = data ?? {};
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month ?? '') || typeof employeeCode !== 'string' || !['staging','legacy'].includes(source) ||
     (saving && (!Array.isArray(changes) || !changes.length || changes.length > 31))) {
     return response({ error: 'invalid_shift' }, 400);
   }
   const db = env.HR_DB;
-  const target = await db.prepare(`SELECT payroll_group FROM employees WHERE employee_code=? AND active=1
+  const legacy = source === 'legacy';
+  const table = legacy ? 'legacy_published_shifts' : 'published_shifts';
+  let target;
+  if (legacy) {
+    if (!await canReadLegacyTeam(env, reviewer, subject)) return response({error:'review_access_required'},403);
+    if (!await legacyShiftsAvailable(db)) return response({error:'shift_storage_unavailable'},503);
+    const directory = await (await staffDirectory(env, reviewer, subject, true)).json();
+    const person = directory.legacyEmployees.find(item => item.active && item.employee_code === employeeCode);
+    if (person) target = {payroll_group:staffBranchKey(person.home_branch_id) === 'OFFICE' ? 'office' : 'retail'};
+    if (target && reviewer.role !== 'OWNER' && reviewer.payroll_group !== target.payroll_group) target = null;
+  } else {
+    target = await db.prepare(`SELECT payroll_group FROM employees WHERE employee_code=? AND active=1
     AND role='STAFF' AND employee_code GLOB 'TEST-*' AND ? IN ('all',payroll_group)`)
     .bind(employeeCode, managementScope(reviewer)).first();
+  }
   if (!target) return response({ error: 'shift_target_unavailable' }, 404);
   const { startDate, endDate } = payrollWindow(target.payroll_group, month + '-01');
   if (!saving) {
     const { results: shifts } = await db.prepare(`SELECT shift_id, work_date, branch_id, kind, starts_at, ends_at, break_minutes
-      FROM published_shifts WHERE employee_code=? AND work_date BETWEEN ? AND ? ORDER BY work_date, starts_at`)
+      FROM ${table} WHERE employee_code=? AND work_date BETWEEN ? AND ? ORDER BY work_date, starts_at`)
       .bind(employeeCode, startDate, endDate).all();
     return response({ startDate, endDate, shifts });
   }
@@ -388,18 +417,19 @@ async function monthlyShifts(request, env, reviewer, operation) {
   try {
     // A failed version or scope check violates the shift's required ID and rolls back the batch.
     await db.batch([
-      db.prepare(shiftInput + ` INSERT INTO published_shifts
+      db.prepare(shiftInput + ` INSERT INTO ${table}
         SELECT NULL, e.employee_code, e.home_branch_id, '', 'off', 0, 1, 0, ?
-        FROM employees e WHERE e.employee_code=? AND (e.active<>1 OR e.role<>'STAFF' OR e.payroll_group<>?
+        FROM ${legacy ? "(SELECT employee_code,'TEST-OFFICE' AS home_branch_id,active,'STAFF' AS role,? AS payroll_group FROM legacy_roster_preview)" : 'employees'} e
+        WHERE e.employee_code=? AND (e.active<>1 OR e.role<>'STAFF' OR e.payroll_group<>?
           OR EXISTS (SELECT 1 FROM input i WHERE
-            (SELECT count(*) FROM published_shifts p WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date)
+            (SELECT count(*) FROM ${table} p WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date)
               <> CASE WHEN i.old_id IS NULL THEN 0 ELSE 1 END
-            OR (i.old_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM published_shifts p
+            OR (i.old_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ${table} p
               WHERE p.employee_code=e.employee_code AND p.work_date=i.work_date AND p.shift_id=i.old_id))))`)
-        .bind(payload, reviewer.employee_code, employeeCode, target.payroll_group),
-      db.prepare(shiftInput + ` DELETE FROM published_shifts WHERE employee_code=? AND shift_id IN (SELECT old_id FROM input)`)
+        .bind(payload, reviewer.employee_code, ...(legacy ? [target.payroll_group] : []), employeeCode, target.payroll_group),
+      db.prepare(shiftInput + ` DELETE FROM ${table} WHERE employee_code=? AND shift_id IN (SELECT old_id FROM input)`)
         .bind(payload, employeeCode),
-      db.prepare(shiftInput + ` INSERT INTO published_shifts
+      db.prepare(shiftInput + ` INSERT INTO ${table}
         SELECT id, ?, branch_id, work_date, kind, starts_at, ends_at, pause, ? FROM input WHERE kind<>'clear'`)
         .bind(payload, employeeCode, reviewer.employee_code),
     ]);
@@ -892,15 +922,7 @@ async function legacyEmployeeRecord(request, env, viewer, subject) {
   const sectionsPromise = Promise.all(queries.map(async ([title, query]) => ({
     title, rows: (await db.prepare(query).bind(code).all()).results,
   })));
-  const latestPhoto = db.prepare(
-    `SELECT a.datetime AS recordedAt, a.check_type AS action, COALESCE(b.branch_name, a.branch_id) AS branch,
-            a.photo_url AS url FROM legacy_archive_Attendance_Log a
-     LEFT JOIN legacy_archive_Branches b ON b.branch_id = a.branch_id
-     WHERE a.employee_code = ? AND a.photo_url IS NOT NULL AND trim(a.photo_url) <> ''
-     ORDER BY a.datetime DESC, a._source_row DESC LIMIT 1`
-  ).bind(code).first();
-  const [sections, photo] = await Promise.all([sectionsPromise, latestPhoto]);
-  return response({ sections, latestPhoto: photo && isLegacyPhotoUrl(photo.url) ? photo : null });
+  return response({ sections: await sectionsPromise });
 }
 
 function isLegacyPhotoUrl(url) {
@@ -958,8 +980,20 @@ async function staffAttendancePhoto(request, env, viewer) {
 const staffResignationReasons = ['ลาออกด้วยเหตุผลส่วนตัว', 'ได้งานใหม่', 'ย้ายที่อยู่', 'ศึกษาต่อ',
   'สุขภาพ', 'สิ้นสุดสัญญา', 'อื่น ๆ'];
 
+async function applyDueStaffTransfers(db) {
+  if (!await staffChangesAvailable(db)) return;
+  await db.prepare(`WITH due AS (
+    SELECT account_code,branch_id,row_number() OVER(PARTITION BY account_code ORDER BY start_date DESC,rowid DESC) AS priority
+    FROM staff_changes WHERE kind='permanent' AND account_code IS NOT NULL AND start_date<=?
+  ) UPDATE employees AS e SET home_branch_id=due.branch_id,
+    payroll_group=CASE WHEN due.branch_id='TEST-OFFICE' THEN 'office' ELSE 'retail' END
+  FROM due WHERE due.priority=1 AND e.employee_code=due.account_code AND e.role='STAFF'
+    AND e.active=1 AND (e.home_branch_id<>due.branch_id OR e.payroll_group<>CASE WHEN due.branch_id='TEST-OFFICE' THEN 'office' ELSE 'retail' END)`)
+    .bind(bangkokWorkDate(new Date())).run();
+}
+
 async function staffChangesAvailable(db) {
-  return !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='staff_changes'").first();
+  return (await db.prepare("SELECT 1 AS available FROM sqlite_schema WHERE type='table' AND name='staff_changes'").first())?.available === 1;
 }
 
 async function hasArchivedEmployeeMaster(db) {
@@ -985,7 +1019,10 @@ function applyStaffChanges(people, changes, today, source) {
         (person.account_code && change.account_code === person.account_code)
       : change.account_code === person.employee_code);
     const resignation = history.find(change => change.kind === 'resignation');
-    const permanent = history.find(change => change.kind === 'permanent');
+    const permanent = history.filter(change => change.kind === 'permanent' && change.start_date <= today)
+      .sort((a,b) => b.start_date.localeCompare(a.start_date))[0];
+    const scheduledPermanent = history.filter(change => change.kind === 'permanent' && change.start_date > today)
+      .sort((a,b) => a.start_date.localeCompare(b.start_date))[0];
     const temporary = history.find((change, index) => change.kind === 'temporary' && change.end_date >= today &&
       (!permanent || index < history.indexOf(permanent)));
     const effective = temporary?.start_date <= today ? temporary : permanent;
@@ -995,7 +1032,7 @@ function applyStaffChanges(people, changes, today, source) {
       home_branch_id: effective ? (source === 'legacy' ? staffBranchKey(effective.branch_id) : effective.branch_id) : person.home_branch_id,
       branch_name: effective?.branch_name ?? person.branch_name,
       active: resignation ? 0 : person.active,
-      resignation, temporary, permanent, history,
+      resignation, temporary, permanent, scheduledPermanent, history,
     };
   });
 }
@@ -1015,7 +1052,6 @@ async function changeStaffEmployment(request, env, reviewer, subject) {
       employeeCode.length > 100 || !['temporary', 'permanent', 'resignation'].includes(kind) ||
       !isDate(startDate) || note.length > 500 ||
       (kind === 'temporary' && (!isDate(endDate) || startDate < today || endDate < startDate)) ||
-      (kind === 'permanent' && startDate !== today) ||
       (kind === 'resignation' && (startDate > today || !staffResignationReasons.includes(reason) || (reason === 'อื่น ๆ' && !note)))) {
     return response({ error: 'invalid_staff_change' }, 400);
   }
@@ -1052,27 +1088,23 @@ async function changeStaffEmployment(request, env, reviewer, subject) {
       WHERE NOT EXISTS (SELECT 1 FROM staff_changes c
         WHERE ((c.source=? AND c.employee_code=?) OR c.account_code=?) AND
           (c.kind='resignation' OR (?='temporary' AND c.kind='temporary' AND c.start_date<=? AND c.end_date>=?
-            AND NOT EXISTS (SELECT 1 FROM staff_changes p WHERE p.kind='permanent' AND p.rowid>c.rowid
+            AND NOT EXISTS (SELECT 1 FROM staff_changes p WHERE p.kind='permanent' AND p.start_date<=c.start_date AND p.rowid>c.rowid
               AND ((p.source=c.source AND p.employee_code=c.employee_code) OR p.account_code=c.account_code)))))
       AND (? <> 'resignation' OR COALESCE((SELECT action FROM attendance_events a WHERE a.employee_code=?
                           ORDER BY recorded_at DESC, rowid DESC LIMIT 1),'') <> 'CHECK_IN')`)
     .bind(id, source, employeeCode, account, kind, branch?.branch_id ?? null, startDate,
       kind === 'temporary' ? endDate : null, kind === 'resignation' ? reason : null, note || null,
       reviewer.employee_code, now.toISOString(), source, employeeCode, account, kind, endDate ?? null, startDate, kind, account)];
-  if (account && kind === 'permanent') {
-    commands.push(db.prepare(`UPDATE employees SET home_branch_id=?, payroll_group=?
-      WHERE employee_code=? AND EXISTS (SELECT 1 FROM staff_changes WHERE change_id=?)`)
-      .bind(branch.branch_id, branch.payroll_group, account, id));
-  }
   if (account && kind === 'resignation') {
     commands.push(db.prepare(`UPDATE employees SET active=0 WHERE employee_code=?
       AND EXISTS (SELECT 1 FROM staff_changes WHERE change_id=?)`).bind(account, id));
   }
   const [result] = await db.batch(commands);
+  if (result.meta.changes && account && kind === 'permanent' && startDate <= today) await applyDueStaffTransfers(db);
   return result.meta.changes ? response({ saved: true }, 201) : response({ error: 'staff_change_conflict' }, 409);
 }
 
-async function staffDirectory(env, reviewer, subject) {
+async function staffDirectory(env, reviewer, subject, staffOnly = false) {
   if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
   const { results } = await env.HR_DB.prepare(
     'SELECT e.employee_code, e.payroll_group, e.role, e.active, e.home_branch_id, b.name AS branch_name, ' +
@@ -1089,7 +1121,7 @@ async function staffDirectory(env, reviewer, subject) {
     'GROUP BY branch_id ORDER BY MIN(display_order), branch_id'
   ).bind(managementScope(reviewer)).all();
   const legacyEmployees = await canReadLegacyTeam(env, reviewer, subject)
-    ? (await readLegacyRoster(env.HR_DB, reviewer.role !== "OWNER")).filter(person => reviewer.role === 'OWNER' ||
+    ? (await readLegacyRoster(env.HR_DB, staffOnly || reviewer.role !== "OWNER")).filter(person => reviewer.role === 'OWNER' ||
       (staffBranchKey(person.home_branch_id) === 'OFFICE' ? 'office' : 'retail') === reviewer.payroll_group) : [];
   const available = await staffChangesAvailable(env.HR_DB);
   const today = bangkokWorkDate(new Date());
@@ -1104,7 +1136,7 @@ async function staffDirectory(env, reviewer, subject) {
     account_code: accountCodes.get(person.employee_code) })), changes, today, 'legacy');
   // Restrict management history to owners, including reasons and notes.
   const limited = rows => reviewer.role === 'OWNER' ? rows : rows.map(
-    ({ history, resignation, temporary, permanent, ...person }) => person);
+    ({ history, resignation, temporary, permanent, scheduledPermanent, ...person }) => person);
   return response({ employees: limited(accounts), legacyEmployees: limited(roster), branches, today, staffResignationReasons,
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
 }
@@ -1877,8 +1909,8 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   const temporary = !manager && await staffChangesAvailable(db) ? await db.prepare(`SELECT t.branch_id FROM staff_changes t
     WHERE t.account_code=? AND t.kind='temporary' AND t.start_date<=? AND t.end_date>=?
       AND NOT EXISTS (SELECT 1 FROM staff_changes p WHERE p.account_code=t.account_code
-        AND p.kind='permanent' AND p.rowid>t.rowid)
-    ORDER BY t.rowid DESC LIMIT 1`).bind(employee.employee_code, today, today).first() : null;
+        AND p.kind='permanent' AND p.start_date<=? AND p.rowid>t.rowid)
+    ORDER BY t.rowid DESC LIMIT 1`).bind(employee.employee_code, today, today, today).first() : null;
   const nearest = manager && hasCoordinates ? await closestRetailBranch(db, latitude, longitude) : null;
   const attendanceBranch = manager ? nearest?.branch_id ?? employee.home_branch_id :
     action === 'CHECK_OUT' && latest?.action === 'CHECK_IN' ? latest.branch_id : temporary?.branch_id ?? employee.home_branch_id;
@@ -2033,7 +2065,15 @@ function liffPage(env, previewPage = null) {
   .staff-filters label { min-width: 0; margin: 0; }
   .staff-filters input, .staff-filters select { width: 100%; }
   #staff-search-filter { grid-column: 1 / -1; }
-  #staff-list { list-style: none; padding: 0; }
+  #staff-list { list-style: none; padding: 0; margin: 0; min-width: 0; }
+  .staff-directory-layout { display:grid; grid-template-columns:minmax(155px, 23%) minmax(0,1fr); gap: 1rem; align-items:start; }
+  #staff-branch-nav { position:sticky; top:12px; max-height:75vh; overflow:auto; display:grid; gap:.25rem; padding:.35rem; }
+  #staff-branch-nav button { min-height:38px; padding:.35rem .5rem; text-align:left; color:#234636; background:#f1f5e9; font-size:.86rem; }
+  #staff-branch-nav button[aria-pressed="true"] { color:white; background:#2c623b; }
+  @media(max-width:620px) { .staff-directory-layout { grid-template-columns:minmax(0,1fr); gap:.3rem; }
+    #staff-branch-nav { position:static; max-height:none; display:flex; overflow-x:auto; }
+    #staff-branch-nav button { width:auto; white-space:nowrap; flex:none; } }
+
   .staff-branch { --branch-bg: #edf1ff; --branch-border: #aab8e3; background: var(--branch-bg);
     border: 1px solid var(--branch-border); border-radius: 20px; padding: .8rem; margin: .9rem 0; }
   .staff-branch[data-brand="pikmee"] { --branch-bg: #fff1d7; --branch-border: #e6bb75; }
@@ -2203,14 +2243,14 @@ function liffPage(env, previewPage = null) {
       <option value="legacy">รายชื่อเดิม</option>
       <option value="staging">บัญชี HR for All</option>
     </select></label>
-    <label>สาขา <select id="staff-branch"></select></label>
+    <select id="staff-branch" hidden aria-label="ตัวกรองสาขา"></select>
     <label>สถานะ <select id="staff-active">
       <option value="">ทุกสถานะ</option><option value="1">ใช้งาน</option><option value="0">ปิดใช้งาน / ลาออก</option>
     </select></label>
     </div>
     <p id="staff-status" role="status"></p>
     <button id="load-staff" type="button" hidden>ลองโหลดรายชื่ออีกครั้ง</button>
-    <ul id="staff-list"></ul>
+    <div class="staff-directory-layout"><nav id="staff-branch-nav" aria-label="เลือกสาขา" hidden></nav><ul id="staff-list"></ul></div>
   </section>
   <section class="card" id="legacy-roster-preview" hidden>
     <h2>ตรวจรายชื่อพนักงานชุดเดิม</h2>
@@ -3409,14 +3449,20 @@ async function loadShiftAdmin() {
   shiftContext = null;
   status.textContent = 'กำลังโหลดพนักงานและสาขา…';
   try {
-    const result = await fetch('/api/staging/staff-directory', { headers: requestHeaders() });
+    const result = await fetch('/api/staging/staff-directory?purpose=shifts', { headers: requestHeaders() });
     if (!result.ok) throw new Error();
     const data = await result.json();
-    shiftEmployees = data.employees.filter(item => item.role === 'STAFF' && item.active);
+    shiftEmployees = [
+      ...data.employees.filter(item => item.role === 'STAFF' && item.active).map(item => ({...item, source:'staging'})),
+      ...data.legacyEmployees.filter(item => item.active).map(item => ({ ...item, source:'legacy',
+        payroll_group:staffGroupKey(item.home_branch_id) === 'OFFICE' ? 'office' : 'retail',
+        home_branch_id:'TEST-' + staffGroupKey(item.home_branch_id),
+      })),
+    ];
     shiftBranches = data.branches;
     employeeCode.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
       [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '), item.employee_code]
-        .filter(Boolean).join(' · '), item.employee_code)));
+        .filter(Boolean).join(' · '), item.source + ':' + item.employee_code)));
     month.value = data.today.slice(0, 7);
     status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีบัญชีพนักงานที่จัดตารางให้ได้';
   } catch {
@@ -3426,7 +3472,11 @@ async function loadShiftAdmin() {
 async function openShiftMonth() {
   const status = document.getElementById('shift-admin-status');
   const params = new URLSearchParams(new FormData(shiftAdminForm));
-  const employee = shiftEmployees.find(item => item.employee_code === params.get('employeeCode'));
+  const employee = shiftEmployees.find(item => item.source + ':' + item.employee_code === params.get('employeeCode'));
+  if (employee) {
+    params.set('employeeCode', employee.employee_code);
+    params.set('source', employee.source);
+  }
   if (!employee) return;
   if (!shiftEditor.hidden && !shiftSave.disabled && !window.confirm('ตารางนี้มีการแก้ไข เปิดตารางใหม่โดยไม่บันทึกใช่ไหม?')) return;
   shiftEditor.hidden = true;
@@ -3464,7 +3514,7 @@ shiftSave.addEventListener('click', async () => {
   status.textContent = 'กำลังบันทึกตาราง…';
   try {
     const result = await fetch('/api/staging/monthly-shifts', {
-      method:'POST', headers:requestHeaders(), body:JSON.stringify({ employeeCode:shiftContext.employee.employee_code,
+      method:'POST', headers:requestHeaders(), body:JSON.stringify({ employeeCode:shiftContext.employee.employee_code, source:shiftContext.employee.source,
         month:shiftContext.month, changes }),
     });
     const data = await result.json();
@@ -3474,7 +3524,7 @@ shiftSave.addEventListener('click', async () => {
         'กรุณาตรวจเวลาเข้า–ออกและเวลาพัก' + (data.workDate ? ' ของ ' + formatThaiDate(data.workDate) : '');
       return;
     }
-    const params = new URLSearchParams({ employeeCode:shiftContext.employee.employee_code, month:shiftContext.month });
+    const params = new URLSearchParams({ employeeCode:shiftContext.employee.employee_code, source:shiftContext.employee.source, month:shiftContext.month });
     const fresh = await fetch('/api/staging/monthly-shifts?' + params, { headers:requestHeaders() });
     if (!fresh.ok) throw new Error();
     renderMonthlyShifts(await fresh.json(), shiftContext.employee);
@@ -4023,6 +4073,16 @@ function selectStaffSource() {
   staffBranch.replaceChildren(new Option('ทุกสาขา', ''), ...Array.from(branches,
     ([id, name]) => new Option(name, id)));
   if (branches.has(selected)) staffBranch.value = selected;
+  const nav = document.getElementById('staff-branch-nav');
+  nav.hidden = !branches.size;
+  nav.replaceChildren(...[['','ทุกสาขา'], ...branches].map(([id,label]) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.branch = id;
+    button.textContent = label;
+    button.onclick = () => { staffBranch.value = id; renderStaffList(); };
+    return button;
+  }));
   renderStaffList();
 }
 
@@ -4059,42 +4119,6 @@ function staffFields(entries, grouped = false) {
     }
   }
   return fields;
-}
-
-function attendancePhotoCard(photo) {
-  const card = document.createElement('section');
-  card.className = 'attendance-photo-card';
-  const heading = document.createElement('h3');
-  heading.textContent = '📷 รูปลงเวลาล่าสุด';
-  const meta = document.createElement('p');
-  card.append(heading, meta);
-  if (!photo) {
-    meta.textContent = 'ยังไม่มีรูปลงเวลาสำหรับพนักงานคนนี้';
-    return card;
-  }
-  const label = archiveActionLabel(photo.action);
-  const time = photo.jpeg ? formatThaiTime(photo.recordedAt) : archiveFieldValue('วันเวลา', photo.recordedAt);
-  meta.textContent = [label || photo.action, time, photo.branch].filter(Boolean).join(' · ');
-  if (photo.url) {
-    const link = document.createElement('a');
-    link.href = photo.url;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.textContent = 'เปิดรูปต้นฉบับใน Google Drive';
-    card.append(link);
-  } else if (photo.jpeg) {
-    const img = document.createElement('img');
-    img.alt = 'รูปที่แนบกับรายการ' + (label || 'ลงเวลา') + 'ล่าสุด';
-    img.src = 'data:image/jpeg;base64,' + photo.jpeg;
-    img.addEventListener('error', () => {
-      img.remove();
-      const message = document.createElement('p');
-      message.textContent = 'มีไฟล์แนบ แต่เปิดรูปนี้ไม่ได้';
-      card.append(message);
-    }, { once: true });
-    card.append(img);
-  }
-  return card;
 }
 
 function archiveActionLabel(value) {
@@ -4213,6 +4237,10 @@ function employmentActions(person, legacy) {
     ['สาขาประจำ', person.permanent.branch_name],
     ['มีผลวันที่', formatThaiDate(person.permanent.start_date)],
   ], true));
+  if (person.scheduledPermanent) panel.append(staffFields([
+    ['กำหนดย้ายถาวร', person.scheduledPermanent.branch_name],
+    ['วันที่มีผล', formatThaiDate(person.scheduledPermanent.start_date)],
+  ], true));
   if (!canManageEmployment) {
     const message = document.createElement('p');
     message.textContent = 'ขณะนี้ดูข้อมูลได้ การย้ายสาขาและบันทึกลาออกจะเปิดเมื่อฐานข้อมูลพร้อม';
@@ -4228,7 +4256,7 @@ function employmentActions(person, legacy) {
   };
   const kind = document.createElement('select');
   kind.append(new Option('เลือกการจัดการ', ''), new Option('ย้ายสาขาชั่วคราว', 'temporary'),
-    new Option('ย้ายสาขาถาวร (มีผลวันนี้)', 'permanent'), new Option('บันทึกลาออกและปิดสิทธิ์', 'resignation'));
+    new Option('ย้ายสาขาถาวร', 'permanent'), new Option('บันทึกลาออกและปิดสิทธิ์', 'resignation'));
   if (!person.active) {
     kind.options[1].disabled = true;
     kind.options[2].disabled = true;
@@ -4261,7 +4289,7 @@ function employmentActions(person, legacy) {
     const temporary = kind.value === 'temporary';
     const resigning = kind.value === 'resignation';
     branchField.hidden = branch.disabled = !kind.value || resigning;
-    startField.hidden = start.disabled = !temporary && !resigning;
+    startField.hidden = start.disabled = !kind.value;
     endField.hidden = end.disabled = !temporary;
     reasonField.hidden = reason.disabled = !resigning;
     noteField.hidden = !kind.value;
@@ -4271,7 +4299,7 @@ function employmentActions(person, legacy) {
     end.required = temporary;
     reason.required = resigning;
     note.required = resigning && reason.value === 'อื่น ๆ';
-    startCaption.textContent = resigning ? 'วันที่ลาออก' : 'เริ่มวันที่';
+    startCaption.textContent = resigning ? 'วันที่ลาออก' : 'วันที่มีผล';
     start.min = temporary ? staffToday : '';
     start.max = resigning ? staffToday : '';
     end.min = start.value || staffToday;
@@ -4289,7 +4317,7 @@ function employmentActions(person, legacy) {
       const result = await fetch('/api/staging/staff-change', {
         method: 'POST', headers: { ...requestHeaders(), 'Content-Type': 'application/json' },
         body: JSON.stringify({ employeeCode: person.employee_code, source: legacy ? 'legacy' : 'staging',
-          kind: kind.value, branchId: branch.value, startDate: kind.value === 'permanent' ? staffToday : start.value,
+          kind: kind.value, branchId: branch.value, startDate: start.value,
           endDate: end.value, reason: reason.value, note: note.value }),
       });
       if (result.status === 409) {
@@ -4318,6 +4346,9 @@ function staffGroupKey(value) {
 }
 
 function renderStaffList() {
+  for (const button of document.querySelectorAll('#staff-branch-nav button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.branch === staffBranch.value));
+  }
   const legacy = staffSource.value === 'legacy';
   const dataset = legacy ? legacyStaff : staff;
   const terms = staffSearchText(staffSearch.value).trim().split(/\\s+/).filter(Boolean);
@@ -4395,7 +4426,7 @@ function renderStaffList() {
           const result = await fetch('/api/staging/legacy-employee-record?code=' + encodeURIComponent(person.employee_code),
             { headers: requestHeaders() });
           if (!result.ok) throw new Error();
-          const { sections, latestPhoto } = await result.json();
+          const { sections } = await result.json();
           const profileSections = sections.map(({ title, rows }) => {
             const group = document.createElement('section');
             const label = document.createElement('h3');
@@ -4411,7 +4442,7 @@ function renderStaffList() {
             }
             return group;
           });
-          archive.replaceChildren(...profileSections, attendancePhotoCard(latestPhoto), legacyAttendancePanel(person.employee_code));
+          archive.replaceChildren(...profileSections, legacyAttendancePanel(person.employee_code));
           loaded = true;
           status.textContent = '';
         } catch {
@@ -4427,24 +4458,6 @@ function renderStaffList() {
     }
     if (canChangeStaffAccess && (legacy || person.role === 'STAFF')) body.append(employmentActions(person, legacy));
     row.append(profile);
-    if (!legacy && canChangeStaffAccess) {
-      profile.addEventListener('toggle', async () => {
-        if (!profile.open) return;
-        const status = document.createElement('p');
-        status.setAttribute('role', 'status');
-        status.textContent = 'กำลังโหลดรูปลงเวลา…';
-        body.prepend(status);
-        try {
-          const result = await fetch('/api/staging/staff-attendance-photo?code=' + encodeURIComponent(person.employee_code),
-            { headers: requestHeaders() });
-          if (!result.ok) throw new Error();
-          const { latestPhoto } = await result.json();
-          status.replaceWith(attendancePhotoCard(latestPhoto));
-        } catch {
-          status.textContent = 'โหลดรูปลงเวลาไม่ได้ กรุณาเปิดรายชื่อใหม่';
-        }
-      }, { once: true });
-    }
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF' && !person.resignation) {
       const button = document.createElement('button');
       button.type = 'button';

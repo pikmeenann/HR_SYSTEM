@@ -31,6 +31,7 @@ test('LINE identity determines the employee and a requested employee code is ign
     HR_DB: {
       prepare(sql) {
         if (sql.includes('database_environment')) return { first: async () => ({ name: 'staging' }) };
+        if (sql.includes('sqlite_schema')) return { first: async () => null };
         assert.match(sql, /WHERE line_user_id = \? AND active = 1/);
         return { bind(id) { matchedIds.push(id); return { first: async () => id === 'mock-line' ? employee : null }; } };
       },
@@ -671,6 +672,16 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('my-schedule?month=2026-10','office-lead-token')).status,400);
 
   db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0016_legacy_published_shifts.sql',import.meta.url),'utf8'));
+  const oldRosterShift = {employeeCode:'LEGACY-2', source:'legacy', month:'2026-12', changes:[
+    {workDate:'2026-12-18',kind:'shift',expectedId:null,branchId:'TEST-P CL',startTime:'10:30',endTime:'21:00',breakMinutes:60},
+  ]};
+  const savedLegacy = await api('monthly-shifts','manager-token',oldRosterShift);
+  assert.equal(savedLegacy.status,200,await savedLegacy.text());
+  assert.equal((await api('monthly-shifts','manager-token',oldRosterShift)).status,409);
+  assert.equal((await api('monthly-shifts','office-lead-token',oldRosterShift)).status,404);
+  const oldRosterSchedule = await (await api('monthly-shifts?source=legacy&employeeCode=LEGACY-2&month=2026-12','manager-token')).json();
+  assert.equal(oldRosterSchedule.shifts[0].work_date,'2026-12-18');
   const employeeChange = 'staff-change';
   const date = (await (await api('staff-directory', 'owner-token')).json()).today;
   const branch = 'TEST-P CL';
@@ -686,6 +697,10 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api(employeeChange, 'owner-token', {...transfer, kind:'permanent'})).status, 201);
   assert.equal((await listedPerson()).temporary, undefined);
   assert.equal(db.prepare("SELECT payroll_group FROM employees WHERE employee_code='TEST-001'").get().payroll_group, 'retail');
+  const laterTransfer = {...transfer, kind:'permanent', branchId:'TEST-OFFICE', startDate:'2026-12-25'};
+  assert.equal((await api(employeeChange,'owner-token',laterTransfer)).status,201);
+  assert.equal((await listedPerson()).home_branch_id,'TEST-P CL');
+  assert.equal((await listedPerson()).scheduledPermanent.start_date,'2026-12-25');
   const resign = { source:'legacy', employeeCode:'LEGACY-1', kind:'resignation', startDate:date, reason:'อื่น ๆ' };
   assert.equal((await api(employeeChange, 'owner-token', resign)).status, 400);
   const recorded = await api(employeeChange, 'owner-token', {...resign, note:'เหตุผลที่แจ้ง'});
