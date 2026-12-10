@@ -1696,6 +1696,23 @@ const attendanceMessages = {
     'ขอบคุณที่อยู่ด้วยกันอีกวัน ขอให้วันนี้ใจดีกับคุณนะ 🌷',
     'ขอให้วันนี้มีทั้งงานที่ราบรื่นและช่วงพักที่สบายใจนะ 🍃',
     'มาแล้วใช่ไหม ยินดีต้อนรับนะ ขอให้วันนี้เป็นวันที่ดีของคุณ ☀️',
+    'สวัสดีตอนเริ่มงานนะ ขอให้วันนี้เจอเรื่องดี ๆ สักเรื่อง 🍋',
+    'ขอบคุณที่มาช่วยดูแลร้านและดูแลกันนะ 🍊',
+    'ดีใจที่ได้เริ่มวันใหม่ด้วยกัน ขอให้งานวันนี้ผ่านไปอย่างราบรื่น 🌿',
+    'ถ้าวันนี้มีหลายอย่างให้ทำ ค่อย ๆ เริ่มจากอย่างหนึ่งนะ 🧡',
+    'ขอให้ได้เจอลูกค้าน่ารักและมีเวลาพักระหว่างวันนะ 🍓',
+    'สวัสดีจ้า พร้อมเมื่อไหร่ค่อยเริ่มนะ เป็นกำลังใจให้ 😊',
+    'ขอบคุณที่ตั้งใจมาทำงาน วันนี้มีอะไรลำบากบอกกันได้นะ 🤝',
+    'ยินดีต้อนรับ ขอให้เริ่มวันด้วยใจสบาย ๆ นะ 🍐',
+    'ขอให้วันนี้มีเรื่องให้ภูมิใจในงานของตัวเองสักอย่างนะ ✨',
+    'ขอบคุณที่มาเติมแรงให้ทีมอีกวัน ขอให้วันนี้เป็นวันที่ดี 🌤️',
+    'วันนี้ขอให้การเตรียมงานและดูแลลูกค้าราบรื่นนะ 🍈',
+    'ถ้าวันนี้งานเยอะ แบ่งกันทำได้เสมอนะ เราอยู่ทีมเดียวกัน 💚',
+    'ขอให้วันนี้มีรอยยิ้ม และมีเวลาหยุดพักเมื่อเหนื่อยนะ 🌼',
+    'สวัสดีจ้า ดีใจที่ได้เจอกัน ขอให้วันนี้เริ่มต้นแบบสบาย ๆ 🥑',
+    'ความใส่ใจของคุณช่วยให้ร้านน่าอยู่ขึ้นทุกวัน ขอบคุณนะ 🍎',
+    'ขอให้เจอเพื่อนร่วมงานใจดีและมีเรื่องให้หัวเราะบ้างนะ 😄',
+    'เริ่มงานด้วยจังหวะของตัวเองได้เลย ขอให้วันนี้ผ่านไปด้วยดี 🍇',
   ],
   CHECK_OUT: [
     'ขอบคุณสำหรับวันนี้นะ เดินทางกลับบ้านปลอดภัย 🚗',
@@ -1711,6 +1728,23 @@ const attendanceMessages = {
     'ขอบคุณนะ งานวันนี้ผ่านไปได้เพราะทุกคนช่วยกัน รวมถึงคุณด้วย 💚',
     'ถ้าวันนี้มีเรื่องยาก ๆ เราเห็นความพยายามของคุณนะ กลับบ้านดี ๆ ครับ 🌤️',
     'จบงานวันนี้แล้ว ขอให้กลับถึงบ้านอย่างปลอดภัยและหลับสบาย 🏡',
+    'วันนี้ขอบคุณที่ช่วยดูแลร้านนะ ขอให้กลับถึงบ้านโดยปลอดภัย 🍊',
+    'ขอให้มื้อเย็นอร่อยและได้นอนหลับเต็มอิ่มนะ 🌙',
+    'วันนี้ทำมามากแล้ว กลับไปพักตัวพักใจกันนะ 🏡',
+    'ขอบคุณที่ช่วยลูกค้าและช่วยเพื่อนร่วมทีมตลอดวันนี้ 💚',
+    'เลิกงานแล้ว ขอให้ช่วงเย็นมีเวลาเป็นของตัวเองนะ 🌿',
+    'เดินทางกลับดี ๆ นะ ขอให้รถไม่ติดและถึงบ้านสบาย ๆ 🚗',
+    'วันนี้เหนื่อยได้ พักได้ ขอบคุณที่ผ่านวันนี้มาด้วยกันนะ 🧡',
+    'ขอบคุณทั้งงานเล็กและงานใหญ่ที่ช่วยดูแลวันนี้นะ 🍓',
+    'กลับบ้านแล้วหาอะไรอร่อย ๆ กินให้หายเหนื่อยนะ 🍍',
+    'ขอให้คืนนี้สงบและพรุ่งนี้มีเรื่องดี ๆ รออยู่นะ ✨',
+    'อีกหนึ่งวันผ่านไปแล้ว ขอบคุณที่ช่วยกันจนจบนะ 🙌',
+    'ขอให้กลับถึงบ้านไว ๆ แล้วได้พักในแบบที่ชอบ 🌼',
+    'ถ้าวันนี้หนักหน่อย คืนนี้พักให้พอนะ พรุ่งนี้ค่อยเริ่มใหม่ 🌱',
+    'ขอบคุณที่ใส่ใจกับงานวันนี้ เจอกันใหม่เมื่อถึงกะนะ 🍐',
+    'ขอบคุณที่ลงแรงให้ทีม ขอให้ทางกลับบ้านราบรื่น 🥑',
+    'วันนี้พอแค่นี้ได้แล้ว พักผ่อนนะ แล้วพบกันใหม่ 💚',
+    'ขอให้กลับบ้านปลอดภัยและมีเรื่องดี ๆ ปิดท้ายวันนะ 🍋',
   ],
 };
 
@@ -1890,7 +1924,9 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   return confirmAttendance(event, nearest?.name);
 }
 
-function liffPage(env, profilePreview = false) {
+function liffPage(env, previewPage = null) {
+  const profilePreview = previewPage === "profile";
+  const registrationPreview = previewPage === "registration";
   if (env.HR_ENVIRONMENT !== 'staging' || !/^\d+-[A-Za-z0-9]+$/.test(env.HR_LIFF_ID ?? '')) {
     return new Response(null, { status: 404 });
   }
@@ -2139,7 +2175,7 @@ function liffPage(env, profilePreview = false) {
   </nav>
   <form class="card" id="registration" hidden>
     <h2>สมัครพนักงานใหม่</h2>
-    <p class="hint">กรอกข้อมูลให้ครบเพื่อให้ฝ่ายบุคคลตรวจสอบ</p>
+    <p class="hint">${registrationPreview ? 'ตัวอย่างฟอร์มสมัคร · ทดลองกรอกได้โดยไม่ส่งข้อมูลหรือเอกสาร' : 'กรอกข้อมูลให้ครบเพื่อให้ฝ่ายบุคคลตรวจสอบ'}</p>
     <label>ชื่อ <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
     <label>นามสกุล <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
     <label>ชื่อเล่น <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
@@ -2153,6 +2189,7 @@ function liffPage(env, profilePreview = false) {
     <label>แนบเอกสาร <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
     <p class="hint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
     <button type="submit">ส่งใบสมัคร</button>
+    <p id="registration-preview-result" role="status"></p>
   </form>
   <form class="card" id="pair" hidden>
     <label>รหัสเชื่อมบัญชี <input name="code" autocomplete="off" required maxlength="32"></label>
@@ -2647,6 +2684,10 @@ async function showRegistration() {
 registration.addEventListener('submit', async event => {
   event.preventDefault();
   const fields = registration.elements;
+  if (registrationPreviewMode) {
+    document.getElementById('registration-preview-result').textContent = 'ตัวอย่าง: กรอกครบแล้ว ไม่มีการส่งใบสมัคร';
+    return;
+  }
   const file = fields.document.files[0];
   if (!file || file.size > 750000) {
     status.textContent = 'กรุณาเลือกเอกสารขนาดไม่เกิน 750 KB';
@@ -2756,6 +2797,7 @@ const myScheduleForm = document.getElementById('my-schedule-form');
 const leaveForm = document.getElementById('leave-form');
 const leaveTypes = { SICK: 'ลาป่วย', VACATION: 'ลาพักร้อน', OTHER: 'อื่น ๆ' };
 const leaveStates = { PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว', CANCELLED: 'ยกเลิกแล้ว' };
+const registrationPreviewMode = ${registrationPreview ? 'true' : 'false'};
 const profilePreviewMode = ${profilePreview ? 'true' : 'false'};
 const previewPeriod = {startDate:'2026-11-21',endDate:'2026-12-20'};
 function previewProfileData(path) {
@@ -4976,7 +5018,15 @@ async function checkAccount(startLogin = false) {
   }
 }
 button.addEventListener('click', () => checkAccount(true));
-if (profilePreviewMode) {
+if (registrationPreviewMode) {
+  document.getElementById('account-status').hidden = true;
+  document.getElementById('welcome').hidden = true;
+  languageSelect.hidden = true;
+  registration.hidden = false;
+  registration.elements.option.replaceChildren(new Option('เลือกสาขา',''), new Option('ออฟฟิศ','test-office'),
+    new Option('พิคมี ชิดลม','demo-pikmee'), new Option('คาโด้ ลาดพร้าว','demo-cado'));
+  registration.elements.document.disabled = true;
+} else if (profilePreviewMode) {
   document.getElementById('account-status').hidden = true;
   document.getElementById('welcome').hidden = true;
   document.getElementById('profile-back').hidden = true;
@@ -4992,7 +5042,8 @@ if (profilePreviewMode) {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    if (request.method === 'GET' && path === '/preview/profile') return liffPage(env, true);
+    if (request.method === 'GET' && path === '/preview/profile') return liffPage(env, 'profile');
+    if (request.method === 'GET' && path === '/preview/registration') return liffPage(env, 'registration');
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
     const operation = env.HR_ENVIRONMENT === 'staging' ? new Map([
       ['POST /api/staging/pair', 'pair'],
