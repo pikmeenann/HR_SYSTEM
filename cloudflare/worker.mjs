@@ -101,6 +101,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
   if (operation === 'staff-change') return changeStaffEmployment(request, env, employee, identity.sub);
+  if (operation === 'promote-office-manager') return promoteOfficeManager(request, env, employee);
   if (operation === 'staff-access') return changeStaffAccess(request, env, employee);
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
@@ -1219,6 +1220,21 @@ async function staffFinances(request, env, viewer, subject, operation) {
     throw error;
   }
   return response({ saved: entries.length }, 201);
+}
+
+async function promoteOfficeManager(request, env, reviewer) {
+  if (env.HR_ENVIRONMENT !== 'staging' || reviewer.role !== 'OWNER' || !canManageTestStaff(env, reviewer)) {
+    return response({ error:'review_access_required' },403);
+  }
+  const body = await request.json().catch(() => null);
+  const code = body?.employeeCode;
+  if (typeof code !== 'string' || !code.startsWith('TEST-') || code.length > 100) {
+    return response({ error:'invalid_employee_code' },400);
+  }
+  const result = await env.HR_DB.prepare(`UPDATE employees SET role='MANAGER'
+    WHERE employee_code=? AND role='STAFF' AND active=1 AND payroll_group='office'
+      AND home_branch_id='TEST-OFFICE'`).bind(code).run();
+  return result.meta.changes ? response({ role:'MANAGER' }) : response({ error:'role_change_conflict' },409);
 }
 
 async function changeStaffAccess(request, env, reviewer) {
@@ -4379,7 +4395,8 @@ function renderStaffList() {
     const fullName = document.createElement('strong');
     fullName.className = 'staff-name';
     fullName.textContent = name ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
-    const activeLabel = person.resignation ? 'ลาออกแล้ว' :
+    const activeLabel = !legacy && person.active && person.role === 'MANAGER' && person.payroll_group === 'office'
+      ? 'หัวหน้าออฟฟิศ' : person.resignation ? 'ลาออกแล้ว' :
       legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
     const meta = document.createElement('span');
     meta.className = 'staff-meta';
@@ -4462,6 +4479,31 @@ function renderStaffList() {
     }
     if (canChangeStaffAccess && (legacy || person.role === 'STAFF')) body.append(employmentActions(person, legacy));
     row.append(profile);
+    if (!legacy && canChangeStaffAccess && person.active && person.role === 'STAFF' &&
+      person.payroll_group === 'office' && person.home_branch_id === 'TEST-OFFICE') {
+      const promote = document.createElement('button');
+      promote.type = 'button';
+      promote.textContent = 'แต่งตั้งเป็นหัวหน้าออฟฟิศ';
+      promote.onclick = async () => {
+        if (!window.confirm('แต่งตั้ง ' + (name || person.employee_code) +
+          ' ให้ดูเวลาเข้า–ออกและอนุมัติใบลาของพนักงานออฟฟิศได้ใช่ไหม?')) return;
+        promote.disabled = true;
+        try {
+          const result = await fetch('/api/staging/promote-office-manager', {
+            method:'POST', headers:requestHeaders(), body:JSON.stringify({employeeCode:person.employee_code}),
+          });
+          if (!result.ok) throw new Error();
+          openStaffCode = person.employee_code;
+          await loadStaffDirectory();
+          staffStatus.textContent = 'แต่งตั้งหัวหน้าออฟฟิศแล้ว';
+        } catch {
+          staffStatus.textContent = 'แต่งตั้งไม่ได้ กรุณาเปิดรายชื่อใหม่เพื่อตรวจสถานะบัญชีและสาขา';
+        } finally {
+          promote.disabled = false;
+        }
+      };
+      body.append(promote);
+    }
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF' && !person.resignation) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -5076,6 +5118,7 @@ export default {
       ['GET /api/staging/legacy-attendance-history', 'legacy-attendance-history'],
       ['GET /api/staging/staff-attendance-photo', 'staff-attendance-photo'],
       ['POST /api/staging/staff-change', 'staff-change'],
+      ['POST /api/staging/promote-office-manager', 'promote-office-manager'],
       ['POST /api/staging/staff-access', 'staff-access'],
       ['GET /api/staging/legacy-roster-preview', 'legacy-roster-preview'],
       ['GET /api/staging/attendance-history', 'attendance-history'],

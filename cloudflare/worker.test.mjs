@@ -722,6 +722,19 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(roster.find(person => person.employee_code === 'LEGACY-1').resignation.reason, 'อื่น ๆ');
   const retailDirectory = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(retailDirectory.every(person => !Object.hasOwn(person, 'resignation')));
+  const promote = (token, employeeCode) => api('promote-office-manager',token,{employeeCode});
+  const applicantCode = 'TEST-APP-' + applied.application.application_id;
+  assert.equal((await promote('manager-token',applicantCode)).status,403);
+  assert.equal((await promote('office-lead-token',applicantCode)).status,403);
+  assert.equal((await promote('owner-token','TEST-RETAIL')).status,409);
+  assert.equal((await promote('owner-token','TEST-OWNER')).status,409);
+  assert.equal((await promote('owner-token',applicantCode)).status,200);
+  assert.equal((await promote('owner-token',applicantCode)).status,409);
+  assert.equal((await api('team-attendance-people?brand=office','applicant-token')).status,200);
+  assert.equal((await api('team-attendance-people?brand=pikmee','applicant-token')).status,403);
+  const promotedQueue = await (await api('leave-review','applicant-token')).json();
+  assert.ok(promotedQueue.requests.every(row => row.branch_name === 'Test'));
+
 
 });
 
