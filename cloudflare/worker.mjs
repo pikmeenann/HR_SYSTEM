@@ -19,7 +19,7 @@ async function databaseIsReady(env) {
 }
 
 const staffOnboardingOnly = env => env.HR_STAFF_ROLLOUT !== 'full';
-const deferredStaffOperations = new Set(['my-schedule','attendance-history','profile-submit','leave-list','leave-submit',
+const deferredStaffOperations = new Set(['my-schedule','attendance-history','leave-list','leave-submit',
   'leave-cancel','checkout-request','attendance-adjustment-list','attendance-adjustment-submit']);
 
 async function readMyEmployee(request, env, operation) {
@@ -84,7 +84,7 @@ async function readMyEmployee(request, env, operation) {
     return applicationRequest(request, env.HR_DB, identity.sub, operation);
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
-  if (employee.role === 'STAFF' && staffOnboardingOnly(env) && deferredStaffOperations.has(operation)) {
+  if (staffOnboardingOnly(env) && deferredStaffOperations.has(operation) && (employee.role === 'STAFF' || (employee.role === 'MANAGER' && ['my-schedule','attendance-history','leave-list','leave-submit','leave-cancel'].includes(operation)))) {
     return response({error:'employee_feature_not_available'},403);
   }
   if (operation === 'legacy-roster-preview') {
@@ -654,6 +654,11 @@ async function employeeLateness(db, employee, today, legacyCode) {
   return {start,end:today,count:history.length,withoutSchedule,history};
 }
 
+async function approvedRegistrationProfile(db, employeeCode) {
+  const row = await db.prepare("SELECT profile_json FROM profile_changes WHERE employee_code=? AND status='APPROVED' AND json_extract(profile_json,'$.registration_only')=1 ORDER BY rowid DESC LIMIT 1").bind(employeeCode).first();
+  return row ? JSON.parse(row.profile_json) : null;
+}
+
 async function employeeProfile(request, env, employee, subject, operation) {
   const review = operation === 'profile-queue' || operation === 'profile-decision';
   if (env.HR_ENVIRONMENT !== 'staging' || (review ? employee.role !== 'OWNER' || !canManageTestStaff(env, employee) :
@@ -661,21 +666,24 @@ async function employeeProfile(request, env, employee, subject, operation) {
     return response({error:'profile_access_required'},403);
   }
   const db = env.HR_DB;
-  if (operation === 'self-profile' && employee.role === 'STAFF' && staffOnboardingOnly(env)) {
+  const available = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='profile_changes'").first();
+  const registrationOnly = !review && staffOnboardingOnly(env);
+  if (operation === 'self-profile' && registrationOnly) {
     const registration = await db.prepare(`SELECT a.first_name,a.last_name,a.nickname,a.birth_date,a.gender,
       a.birthday_greeting,a.document_type,o.label AS branch_name
       FROM employee_applications a JOIN registration_options o ON o.option_id=a.option_id
       WHERE a.line_user_id=? AND a.status='APPROVED'`).bind(subject).first();
-    return response({registrationOnly:true, registration:registration ?? null});
+    const approved = available ? await approvedRegistrationProfile(db,employee.employee_code) : null;
+    const recent = available ? await db.prepare("SELECT status FROM profile_changes WHERE employee_code=? ORDER BY rowid DESC LIMIT 1").bind(employee.employee_code).first() : null;
+    return response({registrationOnly,available,recent,registration:approved ? {...registration,...approved} : registration ?? null});
   }
-  const available = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='profile_changes'").first();
   if (operation === 'profile-queue') {
     const pending = available ? (await db.prepare("SELECT request_id,employee_code,profile_json,submitted_at FROM profile_changes WHERE status='PENDING' ORDER BY submitted_at").all()).results : [];
     return response({available,pending:pending.map(({profile_json,...item}) => ({...item,profile:JSON.parse(profile_json)}))});
   }
   if (operation === 'self-profile') {
     const {profile,legacyCode} = await profileBaseline(db,subject);
-    const latest = available ? await db.prepare("SELECT profile_json FROM profile_changes WHERE employee_code=? AND status='APPROVED' ORDER BY rowid DESC LIMIT 1")
+    const latest = available ? await db.prepare("SELECT profile_json FROM profile_changes WHERE employee_code=? AND status='APPROVED' AND json_extract(profile_json,'$.registration_only') IS NULL ORDER BY rowid DESC LIMIT 1")
       .bind(employee.employee_code).first() : null;
     const recent = available ? await db.prepare("SELECT status,submitted_at FROM profile_changes WHERE employee_code=? ORDER BY rowid DESC LIMIT 1")
       .bind(employee.employee_code).first() : null;
@@ -691,6 +699,17 @@ async function employeeProfile(request, env, employee, subject, operation) {
     return result.meta.changes ? response({status:body.decision}) : response({error:'profile_conflict'},409);
   }
   const raw = body?.profile;
+  if (registrationOnly) {
+    const fields = ['first_name','last_name','nickname','birth_date','gender'];
+    if (!raw || !fields.every(key => typeof raw[key] === 'string' && raw[key].trim().length <= 120) ||
+      !raw.first_name.trim() || !raw.last_name.trim() ||
+      (raw.birth_date && (!validLeaveDate(raw.birth_date) || raw.birth_date > bangkokWorkDate(new Date()))) ||
+      !['','man','woman','another'].includes(raw.gender) || typeof raw.birthday_greeting !== 'boolean') {
+      return response({error:'invalid_profile'},400);
+    }
+    const profile = Object.fromEntries(fields.map(key => [key,raw[key].trim()]));
+    return submitProfileChange(db,employee.employee_code,{...profile,registration_only:1,birthday_greeting:Number(raw.birthday_greeting)});
+  }
   if (!raw || typeof raw.same_address !== 'boolean') return response({error:'invalid_profile'},400);
   const profile = {same_address:raw.same_address};
   for (const key of profileFields) {
@@ -707,9 +726,13 @@ async function employeeProfile(request, env, employee, subject, operation) {
     Boolean(profile.identity_type) !== Boolean(profile.identity_number) ||
     (profile.identity_type === 'national_id' && !/^[0-9]{13}$/.test(profile.identity_number)) ||
     Boolean(profile.bank_name) !== Boolean(profile.bank_account_no)) return response({error:'invalid_profile'},400);
+  return submitProfileChange(db,employee.employee_code,profile);
+}
+
+async function submitProfileChange(db,employeeCode,profile) {
   const result = await db.prepare(`INSERT INTO profile_changes (request_id,employee_code,profile_json,submitted_at)
     SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM profile_changes WHERE employee_code=? AND status='PENDING')`)
-    .bind(crypto.randomUUID(),employee.employee_code,JSON.stringify(profile),new Date().toISOString(),employee.employee_code).run();
+    .bind(crypto.randomUUID(),employeeCode,JSON.stringify(profile),new Date().toISOString(),employeeCode).run();
   return result.meta.changes ? response({status:'PENDING'},201) : response({error:'profile_conflict'},409);
 }
 
@@ -1833,10 +1856,12 @@ async function attendanceConfirmation(db, employeeCode, subject, event) {
   const appreciation = { message: choices[((day + offset) % choices.length + choices.length) % choices.length], occasions: [] };
   if (event.action === 'CHECK_IN') {
     try {
-      const application = await db.prepare(
-        "SELECT birth_date FROM employee_applications WHERE line_user_id = ? AND status = 'APPROVED' AND birthday_greeting = 1"
+      const approved = await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='profile_changes'").first()
+        ? await approvedRegistrationProfile(db,employeeCode) : null;
+      const application = approved ?? await db.prepare(
+        "SELECT birth_date,birthday_greeting FROM employee_applications WHERE line_user_id = ? AND status = 'APPROVED' AND birthday_greeting = 1"
       ).bind(subject).first();
-      if (application?.birth_date && application.birth_date.slice(5, 10) === date.slice(5, 10)) {
+      if (application?.birthday_greeting && application.birth_date && application.birth_date.slice(5, 10) === date.slice(5, 10)) {
         appreciation.occasions.push('🎂 สุขสันต์วันเกิดนะ ขอให้ปีนี้มีแต่เรื่องดี ๆ เข้ามา ดีใจที่มีคุณอยู่กับทีมของเรา');
       }
       const archive = await db.prepare(
@@ -2047,6 +2072,12 @@ function liffPage(env, previewPage = null) {
   .profile-intro .fruit { width: clamp(50px, 12vw, 84px); font-size: clamp(1.6rem, 4vw, 2.55rem); }
   .profile-intro h2 { margin: 0; }
   .profile-topline { display:flex; justify-content:space-between; align-items:center; gap:.85rem; margin-bottom:.8rem; }
+  .profile-intro .profile-topline { border-radius: 18px; padding: 1rem; background:
+    radial-gradient(circle at 85% 15%, #fff7d1 0 3px, transparent 4px) 0 0 / 32px 32px,
+    linear-gradient(120deg,#e2f5e9,#fff4db 58%,#ffe8ed); border: 1px solid #e2ead9; }
+  .profile-intro .profile-topline p { margin: .35rem 0 0; color: #345b47; }
+  #profile-edit { background: #a6324b; color: white; }
+  #profile-form { border-radius: 14px; padding: .9rem; border: 1px solid #ecd1d8; background: #fff8f8; }
   #profile-back, #profile-edit { width:auto; margin:.5rem .35rem .5rem 0; }
   .profile-metric { display:inline-block; background:#fff1d8; border-radius:12px;
     color:#5a3d2b; padding:.5rem .8rem; margin-bottom:.5rem; font-weight:700; }
@@ -2341,9 +2372,9 @@ function liffPage(env, previewPage = null) {
   </section>
   <div id="my-profile" hidden>
   <section class="card profile-intro">
-    <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2>
+    <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2><p>🎄 เก็บข้อมูลของเราให้เป็นปัจจุบัน</p>
       ${profilePreview ? '<p class="hint">ตัวอย่างหน้าพนักงาน · ข้อมูลสมมติทั้งหมด</p>' : ''}
-    </div><span class="fruit" aria-hidden="true">🍓</span></div>
+    </div><span class="fruit" aria-hidden="true">🍓❄️</span></div>
     <button id="profile-back" class="checkout" type="button">กลับหน้าลงเวลา</button>
     <div id="profile-summary"></div>
     <button id="profile-edit" type="button" hidden>ขอแก้ไขข้อมูล</button>
@@ -2353,6 +2384,10 @@ function liffPage(env, previewPage = null) {
         <label>นามสกุล <input name="last_name" required maxlength="120"></label>
         <label>ชื่อเล่น <input name="nickname" maxlength="120"></label>
         <label>วันเกิด <input name="birth_date" type="date"><output></output></label>
+        <label hidden>เพศ <select name="gender"><option value="">ไม่ระบุ</option>
+          <option value="woman">หญิง</option><option value="man">ชาย</option><option value="another">เพศอื่น / นอนไบนารี</option>
+        </select></label>
+        <label class="inline-check" hidden><input name="birthday_greeting" type="checkbox"> รับคำอวยพรวันเกิด</label>
         <label>เอกสารประจำตัว <select name="identity_type">
           <option value="">เลือกประเภท</option><option value="national_id">บัตรประชาชน</option><option value="passport">หนังสือเดินทาง</option>
         </select></label>
@@ -2893,11 +2928,11 @@ const leaveTypes = { SICK: 'ลาป่วย', VACATION: 'ลาพักร�
 const leaveStates = { PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว', CANCELLED: 'ยกเลิกแล้ว' };
 const registrationPreviewMode = ${registrationPreview ? 'true' : 'false'};
 const profilePreviewMode = ${profilePreview ? 'true' : 'false'};
-const staffPreviewMode = ${previewPage === 'staff-profile' ? 'true' : 'false'};
+const staffPreviewMode = ${profilePreview && staffOnboardingOnly(env) ? 'true' : 'false'};
 const onboardingOnly = ${staffOnboardingOnly(env) ? 'true' : 'false'};
 const previewPeriod = {startDate:'2026-11-21',endDate:'2026-12-20'};
 function previewProfileData(path) {
-  if (path === 'my-profile' && staffPreviewMode) return {registrationOnly:true,registration:{
+  if (path === 'my-profile' && staffPreviewMode) return {registrationOnly:true,available:true,registration:{
     first_name:'พิมพ์ใจ',last_name:'สดใส',nickname:'ส้ม',birth_date:'1998-08-15',
     gender:'woman', birthday_greeting:1,document_type:'id_card',branch_name:'ออฟฟิศ',
   }};
@@ -2956,6 +2991,12 @@ const profileLabels = {
   registered_address:'ที่อยู่ตามทะเบียนบ้าน', current_address:'ที่อยู่ที่ติดต่อได้',
 };
 function profileDetails(profile, code) {
+  if (profile.registration_only) {
+    return staffFields([['รหัสพนักงาน',code],['ชื่อ',profile.first_name],['นามสกุล',profile.last_name],
+      ['ชื่อเล่น',profile.nickname],['วันเกิด',profile.birth_date],
+      ['เพศ',({woman:'หญิง',man:'ชาย',another:'เพศอื่น / นอนไบนารี'})[profile.gender]],
+      ['คำอวยพรวันเกิด',profile.birthday_greeting ? 'เปิด' : 'ปิด']], true);
+  }
   const pairs = Object.entries(profileLabels).map(([key,label]) => [label,
     key === 'identity_type' ? ({national_id:'บัตรประชาชน',passport:'หนังสือเดินทาง'})[profile[key]] : profile[key]]);
   return staffFields([['รหัสพนักงาน', code], ...pairs], true);
@@ -2972,7 +3013,13 @@ profileEdit.addEventListener('click', () => {
   profileForm.hidden = !profileForm.hidden;
   if (!profileForm.hidden) profileForm.elements.first_name.focus();
 });
+let registrationProfile = false;
 function showPersonalInformation(registrationOnly) {
+  registrationProfile = registrationOnly;
+  for (const name of ['gender','birthday_greeting']) profileForm.elements[name].closest('label').hidden = !registrationOnly;
+  for (const name of ['identity_type','identity_number','bank_name','bank_account_no','registered_address','same_address','current_address']) {
+    profileForm.elements[name].closest('label').hidden = registrationOnly;
+  }
   document.getElementById('my-profile').hidden = false;
   for (const id of ['my-lateness','attendance-history','my-schedule','my-leave']) {
     document.getElementById(id).hidden = registrationOnly;
@@ -2992,21 +3039,24 @@ async function loadSelfProfile() {
   try {
     const data = await leaveApi('my-profile');
     if (data.registrationOnly) {
-      const item = data.registration;
-      if (!item) {
-        status.textContent = 'ยังไม่มีข้อมูลที่กรอกผ่านแบบฟอร์มสมัคร HR for All';
-        return;
-      }
+      const item = data.registration ?? {};
+      for (const name of ['first_name','last_name','nickname','birth_date','gender']) profileForm.elements[name].value = item[name] ?? '';
+      profileForm.elements.birthday_greeting.checked = Boolean(item.birthday_greeting);
+      profileEdit.hidden = !data.available || data.recent?.status === 'PENDING';
+      status.textContent = data.recent?.status === 'PENDING' ? 'รอเจ้าของอนุมัติ ข้อมูลที่แสดงเป็นข้อมูลปัจจุบัน' :
+        data.recent?.status === 'REJECTED' ? 'คำขอล่าสุดไม่ได้รับอนุมัติ' :
+        !data.available ? 'การส่งคำขอจะเปิดเมื่อฐานข้อมูลพร้อม' :
+        data.registration ? '' : 'ยังไม่มีข้อมูลจากแบบฟอร์มสมัคร สามารถส่งข้อมูลให้เจ้าของตรวจสอบได้';
+      if (!data.registration) return;
       const fields = staffFields([
         ['ชื่อ',item.first_name],['นามสกุล',item.last_name],['ชื่อเล่น',item.nickname],
         ['วันเกิด',item.birth_date],['เพศ',({man:'ชาย',woman:'หญิง',another:'เพศอื่น / นอนไบนารี'})[item.gender]],
         ['สาขาที่สมัคร',item.branch_name],
         ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'พาสปอร์ต'})[item.document_type]],
-        ['คำอวยพรวันเกิด',item.birthday_greeting ? 'เปิด' : 'ปิด'],
+        ['คำอวยพรวันเกิด',item.birthday_greeting == null ? '' : item.birthday_greeting ? 'เปิด' : 'ปิด'],
       ], true);
       fields.classList.add('profile-table');
       summary.append(fields);
-      status.textContent = '';
       return;
     }
     const fields = profileDetails(data.profile, data.employeeCode);
@@ -3048,8 +3098,10 @@ profileForm.addEventListener('submit', async event => {
   event.preventDefault();
   const status = document.getElementById('profile-status');
   const button = profileForm.querySelector('button[type="submit"]');
-  const profile = Object.fromEntries(Object.keys(profileLabels).map(name => [name, profileForm.elements[name].value]));
-  profile.same_address = profileForm.elements.same_address.checked;
+  const names = registrationProfile ? ['first_name','last_name','nickname','birth_date','gender'] : Object.keys(profileLabels);
+  const profile = Object.fromEntries(names.map(name => [name, profileForm.elements[name].value]));
+  const preference = registrationProfile ? 'birthday_greeting' : 'same_address';
+  profile[preference] = profileForm.elements[preference].checked;
   button.disabled = true;
   try {
     await leaveApi('my-profile', {profile});
@@ -3058,7 +3110,7 @@ profileForm.addEventListener('submit', async event => {
       status.textContent = 'ตัวอย่าง: ส่งคำขอให้เจ้าของอนุมัติแล้ว';
     } else await loadSelfProfile();
   } catch {
-    status.textContent = 'ส่งคำขอไม่ได้ กรุณาตรวจข้อมูลเอกสารและบัญชีธนาคาร';
+    status.textContent = 'ส่งคำขอไม่ได้ กรุณาตรวจข้อมูลแล้วลองอีกครั้ง';
   } finally {
     button.disabled = false;
   }
@@ -4055,7 +4107,7 @@ function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
         button(uiText('เช็กเอาต์'), () => { message.textContent = 'ตัวอย่าง: เช็กเอาต์สำเร็จ เดินทางกลับปลอดภัย 🌿'; }));
       const personal = document.createElement('div');
       personal.className = 'actions';
-      personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open(role === 'staff' && onboardingOnly ? '/preview/staff-profile' : '/preview/profile','_blank','noopener')));
+      personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open(onboardingOnly ? '/preview/staff-profile' : '/preview/profile','_blank','noopener')));
       if (manager) personal.append(button('HR Admin Center',showManagerMenu));
       panel.append(subtitle,actions,message,personal);
       preview.replaceChildren(panel);
@@ -4222,7 +4274,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
     document.getElementById('manager-history').onclick = () => {
       menu.hidden = attendance.hidden = true;
       myScheduleForm.elements.month.value = '';
-      showPersonalInformation(employee.role === 'STAFF' && onboardingOnly);
+      showPersonalInformation(onboardingOnly);
       profilePage.scrollIntoView({block:'start'});
     };
     document.getElementById('profile-back').onclick = showPersonal;

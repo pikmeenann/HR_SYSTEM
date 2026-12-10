@@ -732,8 +732,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(roster.find(person => person.employee_code === 'LEGACY-1').resignation.reason, 'อื่น ๆ');
   const retailDirectory = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(retailDirectory.every(person => !Object.hasOwn(person, 'resignation')));
-  const onboarding = operation => worker.fetch(new Request('https://hr.example/api/staging/' + operation,
-    {headers:{Authorization:'Bearer applicant-token'}}), {...env,HR_STAFF_ROLLOUT:'onboarding'});
+  const onboarding = (operation,token='applicant-token',body) => worker.fetch(new Request('https://hr.example/api/staging/' + operation,
+    {headers:{Authorization:'Bearer '+token}, ...(body ? {method:'POST',body:JSON.stringify(body)} : {})}),
+    {...env,HR_STAFF_ROLLOUT:'onboarding'});
   const signupProfile = await (await onboarding('my-profile')).json();
   assert.equal(signupProfile.registrationOnly,true);
   assert.equal(signupProfile.registration.first_name,'Test');
@@ -741,6 +742,22 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await onboarding('leave')).status,403);
   assert.equal((await onboarding('my-schedule')).status,403);
   assert.equal((await onboarding('attendance-history')).status,403);
+  const edited = {first_name:'Updated',last_name:'Example',nickname:'',birth_date:'',gender:'',birthday_greeting:false};
+  for (const token of ['applicant-token','office-lead-token']) {
+    const original = await (await onboarding('my-profile',token)).json();
+    assert.equal(original.registrationOnly,true);
+    assert.equal((await onboarding('leave',token)).status,403);
+    assert.equal((await onboarding('my-schedule',token)).status,403);
+    assert.equal((await onboarding('my-profile',token,{profile:edited})).status,201);
+    const pending = await (await onboarding('my-profile',token)).json();
+    assert.deepEqual(pending.registration,original.registration);
+    assert.equal(pending.recent.status,'PENDING');
+    const queue = await (await onboarding('profile-review','owner-token')).json();
+    const decision = {id:queue.pending[0].request_id,decision:'APPROVED'};
+    assert.equal((await onboarding('profile-review','office-lead-token',decision)).status,403);
+    assert.equal((await onboarding('profile-review','owner-token',decision)).status,200);
+    assert.equal((await (await onboarding('my-profile',token)).json()).registration.first_name,'Updated');
+  }
   const promote = (token, employeeCode) => api('promote-office-manager',token,{employeeCode});
   const applicantCode = 'TEST-APP-' + applied.application.application_id;
   assert.equal((await promote('manager-token',applicantCode)).status,403);
