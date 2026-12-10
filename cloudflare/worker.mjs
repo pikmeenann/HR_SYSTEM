@@ -2083,6 +2083,7 @@ function liffPage(env, profilePreview = false) {
     <strong>HR for All</strong>
     <select id="welcome-language" aria-label="Language / ภาษา">
       <option value="th" lang="th">ไทย</option>
+      <option value="en" lang="en">English</option>
       <option value="lo" lang="lo">ລາວ</option>
       <option value="my" lang="my">မြန်မာ</option>
     </select>
@@ -2415,6 +2416,13 @@ const welcome = {
     ],
     checkAccount: 'เข้าสู่ระบบด้วย LINE', in: 'เช็กอิน', out: 'เช็กเอาต์',
   },
+  en: {
+    team: { general:'Hello, team', office:'Hello, office team', retail:'Hello, store team' },
+    messages: ['Wishing you a good day. Take it one step at a time. We’re cheering you on 🌿',
+      'Start the day with a smile. We hope work goes smoothly 🌼',
+      'Thanks for being here today. We hope something good makes you smile 💚'],
+    checkAccount:'Log in with LINE', in:'Check in', out:'Check out',
+  },
   lo: {
     team: { general: 'ສະບາຍດີທີມຂອງເຮົາ', office: 'ສະບາຍດີທີມຫ້ອງການ', retail: 'ສະບາຍດີທີມໜ້າຮ້ານ' },
     messages: [
@@ -2422,7 +2430,7 @@ const welcome = {
       'ເລີ່ມມື້ໃໝ່ດ້ວຍຮອຍຍິ້ມ ຂໍໃຫ້ວຽກມື້ນີ້ລາບລື່ນ 🌼',
       'ຂອບໃຈທີ່ມາຊ່ວຍກັນມື້ນີ້ ຂໍໃຫ້ພົບເລື່ອງດີໆ ຕະຫຼອດມື້ 💚',
     ],
-    checkAccount: 'ເຂົ້າລະບົບດ້ວຍ LINE', in: 'ລົງເວລາເຂົ້າ (ທົດລອງ)', out: 'ລົງເວລາອອກ (ທົດລອງ)',
+    checkAccount: 'ເຂົ້າລະບົບດ້ວຍ LINE', in: 'ລົງເວລາເຂົ້າ', out: 'ລົງເວລາອອກ',
   },
   my: {
     team: { general: 'အသင်းသားအားလုံး မင်္ဂလာပါ', office: 'ရုံးအဖွဲ့ မင်္ဂလာပါ', retail: 'ဆိုင်အဖွဲ့ မင်္ဂလာပါ' },
@@ -2431,20 +2439,88 @@ const welcome = {
       'နေ့သစ်ကို အပြုံးနဲ့ စတင်လိုက်ပါ။ ဒီနေ့ အလုပ်အဆင်ပြေပါစေ 🌼',
       'ဒီနေ့ အတူတူ ကူညီလုပ်ကိုင်ပေးလို့ ကျေးဇူးတင်ပါတယ်။ ကောင်းတဲ့အရာလေးတွေ ကြုံတွေ့ပါစေ 💚',
     ],
-    checkAccount: 'LINE ဖြင့် ဝင်ရန်', in: 'အလုပ်ဝင်ချိန် (စမ်းသပ်)', out: 'အလုပ်ဆင်းချိန် (စမ်းသပ်)',
+    checkAccount: 'LINE ဖြင့် ဝင်ရန်', in: 'အလုပ်ဝင်ချိန်', out: 'အလုပ်ဆင်းချိန်',
   },
 };
 let selectedLanguage;
 try { selectedLanguage = localStorage.getItem('hr-welcome-language'); } catch {}
-const deviceLanguages = (navigator.languages || [navigator.language]).map(value => value?.split('-')[0].toLowerCase());
-let language = Object.hasOwn(welcome, selectedLanguage) ? selectedLanguage :
-  deviceLanguages.find(value => Object.hasOwn(welcome, value)) || 'th';
+let language = Object.hasOwn(welcome, selectedLanguage) ? selectedLanguage : 'th';
 const messageIndex = Math.floor(Math.random() * welcome.th.messages.length);
 let welcomeTeam = 'general';
 
+// Values remain in their original language. Only interface labels are translated.
+const interfaceText = {
+  'เข้าสู่ระบบ LINE ใหม่': ['Log in to LINE again','ເຂົ້າ LINE ໃໝ່','LINE ဖြင့် ပြန်ဝင်ရန်'],
+  'ลงเวลาเข้า–ออก': ['Time clock','ລົງເວລາເຂົ້າ–ອອກ','အလုပ်ဝင်/ဆင်းချိန်'],
+  'ใช้ตำแหน่งและรูปถ่ายเพื่อบันทึกเวลาเข้า–ออก': ['Use your location and photo to record attendance','ໃຊ້ຕຳແໜ່ງ ແລະ ຮູບຖ່າຍເພື່ອລົງເວລາ','အချိန်မှတ်ရန် တည်နေရာနှင့် ဓာတ်ပုံ အသုံးပြုပါ'],
+  'ข้อมูลของฉัน': ['My information','ຂໍ້ມູນຂອງຂ້ອຍ','ကျွန်ုပ်၏အချက်အလက်'],
+  'กลับหน้าลงเวลา': ['Back to time clock','ກັບໜ້າລົງເວລາ','အချိန်မှတ်စာမျက်နှာသို့ ပြန်ရန်'],
+  'กลับหน้า Admin Center': ['Back to Admin Center','ກັບໄປ Admin Center','Admin Center သို့ ပြန်ရန်'],
+  'กลับหน้าลงเวลาของฉัน': ['Back to my time clock','ກັບໜ້າລົງເວລາຂອງຂ້ອຍ','ကိုယ်ပိုင်အချိန်မှတ်စာမျက်နှာသို့ ပြန်ရန်'],
+  'ขอแก้ไขข้อมูล': ['Request a change','ຂໍແກ້ໄຂຂໍ້ມູນ','အချက်အလက်ပြင်ရန် တောင်းဆိုရန်'],
+  'ส่งให้เจ้าของอนุมัติ': ['Send to owner for approval','ສົ່ງໃຫ້ເຈົ້າຂອງອະນຸມັດ','အတည်ပြုရန် ပိုင်ရှင်ထံ ပေးပို့ရန်'],
+  'รหัสพนักงาน': ['Employee ID','ລະຫັດພະນັກງານ','ဝန်ထမ်းနံပါတ်'],
+  'ชื่อ': ['First name','ຊື່','အမည်'],
+  'นามสกุล': ['Last name','ນາມສະກຸນ','မျိုးရိုးအမည်'],
+  'ชื่อเล่น': ['Nickname','ຊື່ຫຼິ້ນ','အမည်ပြောင်'],
+  'วันเกิด': ['Date of birth','ວັນເກີດ','မွေးသက္ကရာဇ်'],
+  'เอกสารประจำตัว': ['Identity document','ເອກະສານປະຈຳຕົວ','အထောက်အထားစာရွက်စာတမ်း'],
+  'เลขเอกสาร': ['Document number','ເລກເອກະສານ','စာရွက်စာတမ်းနံပါတ်'],
+  'บัตรประชาชน': ['National ID card','ບັດປະຈຳຕົວ','နိုင်ငံသားစိစစ်ရေးကတ်'],
+  'หนังสือเดินทาง': ['Passport','ໜັງສືຜ່ານແດນ','နိုင်ငံကူးလက်မှတ်'],
+  'ธนาคาร': ['Bank','ທະນາຄານ','ဘဏ်'],
+  'เลขบัญชี': ['Account number','ເລກບັນຊີ','ဘဏ်စာရင်းနံပါတ်'],
+  'ที่อยู่ตามทะเบียนบ้าน': ['Registered address','ທີ່ຢູ່ຕາມທະບຽນບ້ານ','အိမ်ထောင်စုစာရင်းပါလိပ်စာ'],
+  'ที่อยู่ที่ติดต่อได้': ['Contact address','ທີ່ຢູ່ຕິດຕໍ່','ဆက်သွယ်ရန်လိပ်စာ'],
+  'ใช้ที่อยู่ตามทะเบียนบ้านเป็นที่อยู่ติดต่อ': ['Use registered address as contact address','ໃຊ້ທີ່ຢູ່ທະບຽນບ້ານເປັນທີ່ຢູ່ຕິດຕໍ່','မှတ်ပုံတင်လိပ်စာကို ဆက်သွယ်ရန်လိပ်စာအဖြစ် သုံးရန်'],
+  '⏱️ การมาสายปีนี้': ['⏱️ Late arrivals this year','⏱️ ການມາຊ້າປີນີ້','⏱️ ယခုနှစ် နောက်ကျမှုများ'],
+  '🕒 ประวัติลงเวลาตามรอบ': ['🕒 Time records by period','🕒 ປະຫວັດລົງເວລາຕາມຮອບ','🕒 ကာလအလိုက် အချိန်မှတ်တမ်း'],
+  '🗓️ ตารางงานของฉัน': ['🗓️ My schedule','🗓️ ຕາຕະລາງວຽກຂອງຂ້ອຍ','🗓️ ကျွန်ုပ်၏ အလုပ်ဇယား'],
+  '🌿 การลาและสิทธิ์คงเหลือ': ['🌿 Leave and balances','🌿 ການລາ ແລະ ສິດທີ່ເຫຼືອ','🌿 ခွင့်နှင့် လက်ကျန်ရက်များ'],
+  'ลาป่วย': ['Sick leave','ລາປ່ວຍ','ဆေးခွင့်'],
+  'ลาพักร้อน': ['Annual leave','ລາພັກປະຈຳປີ','နှစ်ပတ်လည်ခွင့်'],
+  'อื่น ๆ': ['Other','ອື່ນໆ','အခြား'],
+  'ประวัติคำขอ': ['Request history','ປະຫວັດຄຳຂໍ','တောင်းဆိုမှုမှတ်တမ်း'],
+  'ประเภท': ['Type','ປະເພດ','အမျိုးအစား'],
+  'วันเริ่ม': ['Start date','ວັນເລີ່ມ','စတင်ရက်'],
+  'วันสิ้นสุด': ['End date','ວັນສິ້ນສຸດ','ပြီးဆုံးရက်'],
+  'ส่งคำขอ': ['Submit request','ສົ່ງຄຳຂໍ','တောင်းဆိုချက် ပေးပို့ရန်'],
+  'ดูรายการ': ['View records','ເບິ່ງລາຍການ','မှတ်တမ်းများကြည့်ရန်'],
+  'รอบตารางงาน': ['Schedule period','ຮອບຕາຕະລາງວຽກ','အလုပ်ဇယားကာလ'],
+  'ดูรอบนี้': ['View period','ເບິ່ງຮອບນີ້','ကာလကိုကြည့်ရန်'],
+  'รอบปัจจุบัน': ['Current period','ຮອບປັດຈຸບັນ','လက်ရှိကာလ'],
+  'รอบก่อนหน้า': ['Previous period','ຮອບກ່ອນ','ယခင်ကာလ'],
+  'ภาพรวม': ['Overview','ພາບລວມ','ခြုံငုံကြည့်ရန်'],
+  'พนักงาน': ['Employees','ພະນັກງານ','ဝန်ထမ်းများ'],
+  'ตารางงานและการลา': ['Scheduling and leave','ຕາຕະລາງວຽກ ແລະ ການລາ','အလုပ်ဇယားနှင့် ခွင့်'],
+  'ค่าใช้จ่ายและเงินเบิก': ['Expenses and advances','ຄ່າໃຊ້ຈ່າຍ ແລະ ເງິນເບີກ','ကုန်ကျစရိတ်နှင့် ကြိုတင်ငွေ'],
+  'รายชื่อพนักงาน': ['Employee directory','ລາຍຊື່ພະນັກງານ','ဝန်ထမ်းစာရင်း'],
+  'ข้อมูลการเข้างาน': ['Attendance','ຂໍ້ມູນການເຂົ້າວຽກ','အလုပ်တက်ရောက်မှု'],
+  'คำขอแก้เวลาเข้า–ออกงาน': ['Time adjustment requests','ຄຳຂໍແກ້ເວລາເຂົ້າ–ອອກ','အချိန်ပြင်ဆင်ရန် တောင်းဆိုချက်များ'],
+  'อนุมัติพนักงานใหม่': ['Review applications','ກວດໃບສະໝັກ','လျှောက်လွှာများ စစ်ဆေးရန်'],
+  'สมัครพนักงานใหม่': ['Employee registration','ສະໝັກພະນັກງານໃໝ່','ဝန်ထမ်းအသစ် စာရင်းသွင်းရန်'],
+  'จัดตารางงาน': ['Manage schedules','ຈັດຕາຕະລາງວຽກ','အလုပ်ဇယား စီမံရန်'],
+  'อนุมัติใบลา': ['Review leave','ກວດຄຳຂໍລາ','ခွင့်တောင်းဆိုချက် စစ်ဆေးရန်'],
+  'ค่าใช้จ่ายพนักงาน': ['Employee expenses','ຄ່າໃຊ້ຈ່າຍພະນັກງານ','ဝန်ထမ်း ကုန်ကျစရိတ်'],
+  'เบิกเงินล่วงหน้า': ['Pay advances','ເບີກເງິນລ່ວງໜ້າ','ကြိုတင်ငွေ'],
+};
+const localeIndex = {en:0,lo:1,my:2};
+function uiText(text) {
+  return interfaceText[text]?.[localeIndex[language]] ?? text;
+}
+const interfaceLabels = [];
+if (document.createTreeWalker) {
+  const walker = document.createTreeWalker(document.querySelector('main'), 4);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (Object.hasOwn(interfaceText, node.nodeValue.trim())) interfaceLabels.push([node,node.nodeValue]);
+  }
+}
 function renderWelcome() {
   const copy = welcome[language];
   languageSelect.value = language;
+  if (document.documentElement) document.documentElement.lang = language;
+  for (const [node, original] of interfaceLabels) node.nodeValue = original.replace(original.trim(), uiText(original.trim()));
   greeting.lang = welcomeNote.lang = button.lang = language;
   greeting.textContent = copy.team[welcomeTeam] + ' ☀️';
   welcomeNote.textContent = copy.messages[messageIndex];
@@ -2457,7 +2533,7 @@ function renderWelcome() {
 }
 
 languageSelect.addEventListener('change', () => {
-  language = languageSelect.value;
+  language = Object.hasOwn(welcome, languageSelect.value) ? languageSelect.value : 'th';
   try { localStorage.setItem('hr-welcome-language', language); } catch {}
   renderWelcome();
 });
@@ -2727,7 +2803,7 @@ async function leaveApi(path, data) {
   return value;
 }
 function leaveLine(row) {
-  return leaveTypes[row.leave_type] + ' · ' + formatThaiDate(row.start_date) +
+  return uiText(leaveTypes[row.leave_type]) + ' · ' + formatThaiDate(row.start_date) +
     (row.start_date === row.end_date ? '' : ' ถึง ' + formatThaiDate(row.end_date));
 }
 const profileForm = document.getElementById('profile-form');
@@ -3386,7 +3462,7 @@ async function loadMySchedule() {
     const { month, period, days, source, allowed } = await result.json();
     const picker = myScheduleForm.elements.month;
     picker.replaceChildren(...allowed.map((value, index) =>
-      new Option((index ? 'รอบก่อนหน้า' : 'รอบปัจจุบัน') + ' · ' + value, value)));
+      new Option(uiText(index ? 'รอบก่อนหน้า' : 'รอบปัจจุบัน') + ' · ' + value, value)));
     picker.value = month;
     periodLabel.textContent = formatThaiDate(period.startDate) + ' ถึง ' + formatThaiDate(period.endDate);
     status.textContent = {
@@ -3795,7 +3871,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'menu-tile';
-    button.textContent = name;
+    button.textContent = uiText(name);
     if (note) {
       const description = document.createElement('small');
       description.textContent = panel ? note : 'กำลังพัฒนา · ' + note;
@@ -3843,7 +3919,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
     const group = document.createElement('section');
     group.className = 'menu-group';
     const heading = document.createElement('h3');
-    heading.textContent = label;
+    heading.textContent = uiText(label);
     const grid = document.createElement('div');
     grid.className = 'actions';
     grid.append(...pages.filter(([, panel]) => panel !== 'test-attendance' ||
@@ -3929,7 +4005,7 @@ function staffFields(entries, grouped = false) {
   for (const [label, value] of entries) {
     const term = document.createElement('dt');
     const description = document.createElement('dd');
-    term.textContent = label;
+    term.textContent = uiText(label);
     description.textContent = value === '' || value == null ? '—' : archiveFieldValue(label, value);
     if (grouped) {
       const row = document.createElement('div');
@@ -4860,6 +4936,7 @@ async function checkAccount(startLogin = false) {
       const { employee, openCheckIn, latestAttendance, officeSchedule, canManageStaff, canPreviewRoster, serverNow } = await result.json();
       serverClock = Number.isFinite(serverNow) ? { now: serverNow, started: performance.now() } : null;
       const isOwner = employee.role === 'OWNER';
+      languageSelect.hidden = true;
       document.getElementById('welcome').hidden = isOwner;
       document.getElementById('account-status').hidden = isOwner;
       managerClock = employee.role === 'MANAGER' && canManageStaff === true;
@@ -4881,6 +4958,7 @@ async function checkAccount(startLogin = false) {
       status.textContent = 'ยืนยันบัญชี HR for Allสำเร็จ';
     }
     else if (result.status === 403) {
+      languageSelect.hidden = true;
       await showRegistration();
     }
     else if (result.status === 401) {
@@ -4902,6 +4980,7 @@ if (profilePreviewMode) {
   document.getElementById('account-status').hidden = true;
   document.getElementById('welcome').hidden = true;
   document.getElementById('profile-back').hidden = true;
+  languageSelect.hidden = true;
   document.getElementById('my-profile').hidden = false;
   void Promise.all([loadSelfProfile(),loadLeave(false),loadMySchedule(),loadAttendanceHistory()]);
 } else if (typeof liff !== 'undefined') void checkAccount();

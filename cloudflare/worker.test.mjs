@@ -700,7 +700,7 @@ test('staging attendance persists exactly one event per action and recovers retr
 
 });
 
-test('the welcome follows device and saved language while keeping the employee team', async () => {
+test('the welcome defaults to Thai and keeps the selected language across the personal interface', async () => {
   const { runInNewContext } = await import('node:vm');
   const page = await worker.fetch(new Request('https://hr.example/liff/'), {
     HR_ENVIRONMENT: 'staging', HR_LIFF_ID: '1234-test',
@@ -737,8 +737,8 @@ test('the welcome follows device and saved language while keeping the employee t
     [['dt', 'ชื่อ-นามสกุล'], ['dd', 'ชื่อพนักงานตัวอย่าง']],
     [['dt', 'ที่อยู่'], ['dd', 'บ้านเลขที่ 123 ถนนสุขุมวิท กรุงเทพมหานคร']],
   ]);
-  assert.match(get('greeting').textContent, /ທີມຫ້ອງການ/);
-  assert.match(get('welcome-note').textContent, /ຮອຍຍິ້ມ/);
+  assert.match(get('greeting').textContent, /ทีมออฟฟิศ/);
+  assert.match(get('welcome-note').textContent, /รอยยิ้ม/);
   const selector = get('welcome-language');
   selector.value = 'my';
   selector.change();
