@@ -18,6 +18,10 @@ async function databaseIsReady(env) {
   return row?.name === env.HR_ENVIRONMENT;
 }
 
+const staffOnboardingOnly = env => env.HR_STAFF_ROLLOUT !== 'full';
+const deferredStaffOperations = new Set(['my-schedule','attendance-history','profile-submit','leave-list','leave-submit',
+  'leave-cancel','checkout-request','attendance-adjustment-list','attendance-adjustment-submit']);
+
 async function readMyEmployee(request, env, operation) {
   const token = /^Bearer ([^\s,]{1,8192})$/i.exec(request.headers.get('Authorization') ?? '')?.[1];
   if (!token) return response({ error: 'line_login_required' }, 401);
@@ -80,6 +84,9 @@ async function readMyEmployee(request, env, operation) {
     return applicationRequest(request, env.HR_DB, identity.sub, operation);
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
+  if (employee.role === 'STAFF' && staffOnboardingOnly(env) && deferredStaffOperations.has(operation)) {
+    return response({error:'employee_feature_not_available'},403);
+  }
   if (operation === 'legacy-roster-preview') {
     if (employee.role !== "OWNER" || !await canPreviewLegacyRoster(env, employee, identity.sub)) return response({ error: 'review_access_required' }, 403);
     return response({ employees: await readLegacyRoster(env.HR_DB) });
@@ -654,6 +661,13 @@ async function employeeProfile(request, env, employee, subject, operation) {
     return response({error:'profile_access_required'},403);
   }
   const db = env.HR_DB;
+  if (operation === 'self-profile' && employee.role === 'STAFF' && staffOnboardingOnly(env)) {
+    const registration = await db.prepare(`SELECT a.first_name,a.last_name,a.nickname,a.birth_date,a.gender,
+      a.birthday_greeting,a.document_type,o.label AS branch_name
+      FROM employee_applications a JOIN registration_options o ON o.option_id=a.option_id
+      WHERE a.line_user_id=? AND a.status='APPROVED'`).bind(subject).first();
+    return response({registrationOnly:true, registration:registration ?? null});
+  }
   const available = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='profile_changes'").first();
   if (operation === 'profile-queue') {
     const pending = available ? (await db.prepare("SELECT request_id,employee_code,profile_json,submitted_at FROM profile_changes WHERE status='PENDING' ORDER BY submitted_at").all()).results : [];
@@ -1988,7 +2002,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
 }
 
 function liffPage(env, previewPage = null) {
-  const profilePreview = previewPage === "profile";
+  const profilePreview = previewPage === "profile" || previewPage === "staff-profile";
   const registrationPreview = previewPage === "registration";
   if (env.HR_ENVIRONMENT !== 'staging' || !/^\d+-[A-Za-z0-9]+$/.test(env.HR_LIFF_ID ?? '')) {
     return new Response(null, { status: 404 });
@@ -2353,7 +2367,7 @@ function liffPage(env, previewPage = null) {
     </form>
     <p id="profile-status" role="status"></p>
   </section>
-  <section class="card">
+  <section class="card" id="my-lateness">
     <h2>⏱️ การมาสายปีนี้</h2>
     <div id="lateness-summary"></div>
   </section>
@@ -2801,6 +2815,7 @@ registration.addEventListener('submit', async event => {
 });
 const attendance = document.getElementById('test-attendance');
 let managerClock = false;
+let staffRegistrationPhase = false;
 const pending = new Map();
 const officeWorkday = document.getElementById('office-workday');
 const latestAttendance = document.getElementById('latest-attendance');
@@ -2878,8 +2893,14 @@ const leaveTypes = { SICK: 'ลาป่วย', VACATION: 'ลาพักร�
 const leaveStates = { PENDING: 'รออนุมัติ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว', CANCELLED: 'ยกเลิกแล้ว' };
 const registrationPreviewMode = ${registrationPreview ? 'true' : 'false'};
 const profilePreviewMode = ${profilePreview ? 'true' : 'false'};
+const staffPreviewMode = ${previewPage === 'staff-profile' ? 'true' : 'false'};
+const onboardingOnly = ${staffOnboardingOnly(env) ? 'true' : 'false'};
 const previewPeriod = {startDate:'2026-11-21',endDate:'2026-12-20'};
 function previewProfileData(path) {
+  if (path === 'my-profile' && staffPreviewMode) return {registrationOnly:true,registration:{
+    first_name:'พิมพ์ใจ',last_name:'สดใส',nickname:'ส้ม',birth_date:'1998-08-15',
+    gender:'woman', birthday_greeting:1,document_type:'id_card',branch_name:'ออฟฟิศ',
+  }};
   if (path === 'my-profile') return {
     available:true, employeeCode:'DEMO-01', profile:{
       first_name:'พิมพ์ใจ',last_name:'สดใส',nickname:'ส้ม',birth_date:'1998-08-15',identity_type:'national_id',
@@ -2951,6 +2972,15 @@ profileEdit.addEventListener('click', () => {
   profileForm.hidden = !profileForm.hidden;
   if (!profileForm.hidden) profileForm.elements.first_name.focus();
 });
+function showPersonalInformation(registrationOnly) {
+  document.getElementById('my-profile').hidden = false;
+  for (const id of ['my-lateness','attendance-history','my-schedule','my-leave']) {
+    document.getElementById(id).hidden = registrationOnly;
+  }
+  if (registrationOnly) void loadSelfProfile();
+  else void Promise.all([loadSelfProfile(),loadLeave(false),loadMySchedule(),loadAttendanceHistory()]);
+}
+
 async function loadSelfProfile() {
   const status = document.getElementById('profile-status');
   const summary = document.getElementById('profile-summary');
@@ -2961,6 +2991,24 @@ async function loadSelfProfile() {
   lateness.replaceChildren();
   try {
     const data = await leaveApi('my-profile');
+    if (data.registrationOnly) {
+      const item = data.registration;
+      if (!item) {
+        status.textContent = 'ยังไม่มีข้อมูลที่กรอกผ่านแบบฟอร์มสมัคร HR for All';
+        return;
+      }
+      const fields = staffFields([
+        ['ชื่อ',item.first_name],['นามสกุล',item.last_name],['ชื่อเล่น',item.nickname],
+        ['วันเกิด',item.birth_date],['เพศ',({man:'ชาย',woman:'หญิง',another:'เพศอื่น / นอนไบนารี'})[item.gender]],
+        ['สาขาที่สมัคร',item.branch_name],
+        ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'พาสปอร์ต'})[item.document_type]],
+        ['คำอวยพรวันเกิด',item.birthday_greeting ? 'เปิด' : 'ปิด'],
+      ], true);
+      fields.classList.add('profile-table');
+      summary.append(fields);
+      status.textContent = '';
+      return;
+    }
     const fields = profileDetails(data.profile, data.employeeCode);
     fields.classList.add('profile-table');
     summary.append(fields);
@@ -4007,7 +4055,7 @@ function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
         button(uiText('เช็กเอาต์'), () => { message.textContent = 'ตัวอย่าง: เช็กเอาต์สำเร็จ เดินทางกลับปลอดภัย 🌿'; }));
       const personal = document.createElement('div');
       personal.className = 'actions';
-      personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open('/preview/profile','_blank','noopener')));
+      personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open(role === 'staff' && onboardingOnly ? '/preview/staff-profile' : '/preview/profile','_blank','noopener')));
       if (manager) personal.append(button('HR Admin Center',showManagerMenu));
       panel.append(subtitle,actions,message,personal);
       preview.replaceChildren(panel);
@@ -4173,9 +4221,8 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
     };
     document.getElementById('manager-history').onclick = () => {
       menu.hidden = attendance.hidden = true;
-      profilePage.hidden = false;
       myScheduleForm.elements.month.value = '';
-      void Promise.all([loadSelfProfile(), loadLeave(false), loadMySchedule(), loadAttendanceHistory()]);
+      showPersonalInformation(employee.role === 'STAFF' && onboardingOnly);
       profilePage.scrollIntoView({block:'start'});
     };
     document.getElementById('profile-back').onclick = showPersonal;
@@ -4898,9 +4945,9 @@ let serverClock;
 function setOpenCheckIn(value) {
   clearTimeout(reminderTimer);
   openCheckIn = value;
-  manual.hidden = managerClock || !value;
+  manual.hidden = managerClock || staffRegistrationPhase || !value;
   reminder.hidden = true;
-  if (managerClock || !openCheckIn || !serverClock || dismissedCheckIn === openCheckIn) return;
+  if (managerClock || staffRegistrationPhase || !openCheckIn || !serverClock || dismissedCheckIn === openCheckIn) return;
   const elapsed = serverClock.now + (performance.now() - serverClock.started) - Date.parse(openCheckIn);
   if (!Number.isFinite(elapsed)) return;
   const remaining = 11 * 3600000 - elapsed;
@@ -5193,6 +5240,7 @@ async function checkAccount(startLogin = false) {
       document.getElementById('welcome').hidden = isOwner;
       document.getElementById('account-status').hidden = isOwner;
       managerClock = employee.role === 'MANAGER' && canManageStaff === true;
+      staffRegistrationPhase = employee.role === 'STAFF' && onboardingOnly;
       attendance.hidden = (!managerClock && employee.role !== 'STAFF') || !employee.employee_code.startsWith('TEST-') ||
         !employee.home_branch_id.startsWith('TEST-');
       document.getElementById('manager-personal-links').hidden = !managerClock && employee.role !== 'STAFF';
@@ -5243,8 +5291,7 @@ if (registrationPreviewMode) {
   document.getElementById('welcome').hidden = true;
   document.getElementById('profile-back').hidden = true;
   languageSelect.hidden = true;
-  document.getElementById('my-profile').hidden = false;
-  void Promise.all([loadSelfProfile(),loadLeave(false),loadMySchedule(),loadAttendanceHistory()]);
+  showPersonalInformation(staffPreviewMode);
 } else if (typeof liff !== 'undefined') void checkAccount();
 </script>
 </body>
@@ -5254,6 +5301,7 @@ if (registrationPreviewMode) {
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
+    if (request.method === 'GET' && path === '/preview/staff-profile') return liffPage(env, 'staff-profile');
     if (request.method === 'GET' && path === '/preview/profile') return liffPage(env, 'profile');
     if (request.method === 'GET' && path === '/preview/registration') return liffPage(env, 'registration');
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);

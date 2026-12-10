@@ -95,6 +95,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
     HR_ENVIRONMENT: 'staging',
+    HR_STAFF_ROLLOUT: 'full',
     LINE_LOGIN_CHANNEL_ID: '1234',
     HR_DB: { async batch(statements) {
       db.exec('BEGIN');
@@ -731,6 +732,15 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(roster.find(person => person.employee_code === 'LEGACY-1').resignation.reason, 'อื่น ๆ');
   const retailDirectory = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(retailDirectory.every(person => !Object.hasOwn(person, 'resignation')));
+  const onboarding = operation => worker.fetch(new Request('https://hr.example/api/staging/' + operation,
+    {headers:{Authorization:'Bearer applicant-token'}}), {...env,HR_STAFF_ROLLOUT:'onboarding'});
+  const signupProfile = await (await onboarding('my-profile')).json();
+  assert.equal(signupProfile.registrationOnly,true);
+  assert.equal(signupProfile.registration.first_name,'Test');
+  assert.equal(Object.hasOwn(signupProfile.registration,'document_bytes'),false);
+  assert.equal((await onboarding('leave')).status,403);
+  assert.equal((await onboarding('my-schedule')).status,403);
+  assert.equal((await onboarding('attendance-history')).status,403);
   const promote = (token, employeeCode) => api('promote-office-manager',token,{employeeCode});
   const applicantCode = 'TEST-APP-' + applied.application.application_id;
   assert.equal((await promote('manager-token',applicantCode)).status,403);
