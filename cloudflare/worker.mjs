@@ -142,13 +142,144 @@ async function readMyEmployee(request, env, operation) {
   return response({ employee });
 }
 
+const registrationStrings = {
+  "th": {
+    "title": "สมัครพนักงานใหม่",
+    "nationality": "สัญชาติ",
+    "pickNationality": "เลือกสัญชาติ",
+    "branch": "สังกัด",
+    "pickBranch": "เลือกสาขา",
+    "office": "ออฟฟิศ",
+    "pikmee": "หน้าร้าน · พิคมี",
+    "cado": "หน้าร้าน · คาโด้",
+    "first": "ชื่อ",
+    "last": "นามสกุล",
+    "nick": "ชื่อเล่น",
+    "gender": "เพศ",
+    "pickGender": "เลือกเพศ",
+    "man": "ชาย",
+    "woman": "หญิง",
+    "lgbtq": "LGBTQ",
+    "birth": "วันเดือนปีเกิด",
+    "mobile": "เบอร์มือถือ",
+    "address": "ที่อยู่ที่ติดต่อได้",
+    "document": "ประเภทเอกสาร",
+    "pickDocument": "เลือกประเภท",
+    "idCard": "บัตรประชาชน",
+    "passport": "หนังสือเดินทาง",
+    "attachment": "แนบเอกสาร",
+    "fileHint": "รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB",
+    "submit": "ส่งใบสมัคร",
+    "nameHint": "กรอกชื่อ นามสกุล และชื่อเล่นเป็นภาษาไทย",
+    "sent": "ส่งใบสมัครแล้ว รอเจ้าหน้าที่ตรวจสอบ",
+    "error": "กรุณาตรวจข้อมูลและไฟล์แนบแล้วลองอีกครั้ง",
+    "language": "ภาษาของแบบฟอร์ม"
+  },
+  "en": {
+    "title": "Employee application",
+    "nationality": "Nationality",
+    "pickNationality": "Select nationality",
+    "branch": "Work location",
+    "pickBranch": "Select branch",
+    "office": "Office",
+    "pikmee": "Stores · PikMee!",
+    "cado": "Stores · CadoCado",
+    "first": "First name",
+    "last": "Last name",
+    "nick": "Nickname",
+    "gender": "Gender",
+    "pickGender": "Select gender",
+    "man": "Man",
+    "woman": "Woman",
+    "lgbtq": "LGBTQ",
+    "birth": "Date of birth",
+    "mobile": "Mobile number",
+    "address": "Contact address",
+    "document": "Document type",
+    "pickDocument": "Select document type",
+    "idCard": "National ID card",
+    "passport": "Passport",
+    "attachment": "Attach document",
+    "fileHint": "JPG, PNG or PDF up to 750 KB",
+    "submit": "Submit application",
+    "nameHint": "Enter your first name, last name and nickname in English or Thai only.",
+    "sent": "Application submitted. Awaiting review.",
+    "error": "Check your details and attachment, then try again.",
+    "language": "Form language"
+  },
+  "lo": {
+    "title": "ແບບຟອມສະໝັກພະນັກງານ",
+    "nationality": "ສັນຊາດ",
+    "pickNationality": "ເລືອກສັນຊາດ",
+    "branch": "ສະຖານທີ່ເຮັດວຽກ",
+    "pickBranch": "ເລືອກສາຂາ",
+    "office": "ຫ້ອງການ",
+    "pikmee": "ຮ້ານ · PikMee!",
+    "cado": "ຮ້ານ · CadoCado",
+    "first": "ຊື່",
+    "last": "ນາມສະກຸນ",
+    "nick": "ຊື່ຫຼິ້ນ",
+    "gender": "ເພດ",
+    "pickGender": "ເລືອກເພດ",
+    "man": "ຊາຍ",
+    "woman": "ຍິງ",
+    "lgbtq": "LGBTQ",
+    "birth": "ວັນເດືອນປີເກີດ",
+    "mobile": "ເບີໂທລະສັບ",
+    "address": "ທີ່ຢູ່ຕິດຕໍ່",
+    "document": "ປະເພດເອກະສານ",
+    "pickDocument": "ເລືອກປະເພດ",
+    "idCard": "ບັດປະຈຳຕົວ",
+    "passport": "ໜັງສືຜ່ານແດນ",
+    "attachment": "ແນບເອກະສານ",
+    "fileHint": "ໄຟລ໌ JPG, PNG ຫຼື PDF ບໍ່ເກີນ 750 KB",
+    "submit": "ສົ່ງໃບສະໝັກ",
+    "nameHint": "ພິມຊື່, ນາມສະກຸນ ແລະຊື່ຫຼິ້ນເປັນພາສາໄທ ຫຼືອັງກິດເທົ່ານັ້ນ.",
+    "sent": "ສົ່ງໃບສະໝັກແລ້ວ. ກຳລັງລໍຖ້າການກວດສອບ.",
+    "error": "ກວດຂໍ້ມູນ ແລະໄຟລ໌ແນບ ແລ້ວລອງໃໝ່.",
+    "language": "ພາສາແບບຟອມ"
+  },
+  "my": {
+    "title": "ဝန်ထမ်းလျှောက်လွှာ",
+    "nationality": "နိုင်ငံသား",
+    "pickNationality": "နိုင်ငံသား ရွေးပါ",
+    "branch": "အလုပ်လုပ်မည့်နေရာ",
+    "pickBranch": "ဆိုင်ခွဲ ရွေးပါ",
+    "office": "ရုံး",
+    "pikmee": "ဆိုင် · PikMee!",
+    "cado": "ဆိုင် · CadoCado",
+    "first": "အမည်",
+    "last": "မျိုးရိုးအမည်",
+    "nick": "အိမ်ခေါ်နာမည်",
+    "gender": "ကျား/မ",
+    "pickGender": "ရွေးပါ",
+    "man": "အမျိုးသား",
+    "woman": "အမျိုးသမီး",
+    "lgbtq": "LGBTQ",
+    "birth": "မွေးသက္ကရာဇ်",
+    "mobile": "မိုဘိုင်းဖုန်းနံပါတ်",
+    "address": "ဆက်သွယ်ရန်လိပ်စာ",
+    "document": "စာရွက်စာတမ်းအမျိုးအစား",
+    "pickDocument": "အမျိုးအစား ရွေးပါ",
+    "idCard": "မှတ်ပုံတင်ကတ်",
+    "passport": "နိုင်ငံကူးလက်မှတ်",
+    "attachment": "စာရွက်စာတမ်း ပူးတွဲပါ",
+    "fileHint": "JPG၊ PNG သို့မဟုတ် PDF၊ အများဆုံး 750 KB",
+    "submit": "လျှောက်လွှာ တင်ပါ",
+    "nameHint": "အမည်၊ မျိုးရိုးအမည်နှင့် အိမ်ခေါ်နာမည်ကို ထိုင်း သို့မဟုတ် အင်္ဂလိပ်ဖြင့်သာ ရေးပါ။",
+    "sent": "လျှောက်လွှာတင်ပြီးပါပြီ။ စစ်ဆေးမှုကို စောင့်ဆိုင်းနေပါသည်။",
+    "error": "အချက်အလက်နှင့် ပူးတွဲဖိုင်ကို စစ်ပြီး ထပ်စမ်းပါ။",
+    "language": "ဖောင်ဘာသာစကား"
+  }
+};
+
 async function applicationRequest(request, db, subject, operation) {
   const existing = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
     .bind(subject).first();
   if (existing) return response({ application: existing });
   if (operation === 'registration-options') {
     const { results } = await db.prepare(
-      'SELECT option_id, label FROM registration_options WHERE active = 1 ORDER BY display_order, option_id'
+      'SELECT option_id, label, employer_code FROM registration_options WHERE active = 1 ORDER BY display_order, option_id'
     ).all();
     return response({ options: results });
   }
@@ -173,6 +304,8 @@ async function applicationRequest(request, db, subject, operation) {
   const clean = (value) => typeof value === 'string' ? value.trim() : '';
   const mobile = clean(data?.mobile).replace(/[\s()-]/g, '');
   const nationality = clean(data?.nationality);
+  const contactAddress = clean(data?.contactAddress);
+  if (!contactAddress || contactAddress.length > 500) return response({error:'invalid_address'},400);
   const namePattern = nationality === 'thai' ? /^[\p{Script_Extensions=Thai} .'-]+$/u :
     /^[\p{Script_Extensions=Thai}\p{Script_Extensions=Latin}\p{M} .’'-]+$/u;
   const firstName = clean(data?.firstName);
@@ -182,7 +315,7 @@ async function applicationRequest(request, db, subject, operation) {
   const gender = clean(data?.gender);
   const option = clean(data?.option);
   if (!/^\+?[0-9]{8,15}$/.test(mobile)) return response({error:'invalid_mobile'},400);
-  if (!['thai','other'].includes(nationality) || ![firstName,lastName,nickname].every(value =>
+  if (!['thai','lao','myanmar'].includes(nationality) || ![firstName,lastName,nickname].every(value =>
     value.length <= 100 && /\p{L}/u.test(value) && namePattern.test(value))) return response({error:'invalid_name_language'},400);
   if ((gender && !['man', 'woman', 'another'].includes(gender)) ||
       !['id_card', 'passport'].includes(data?.documentType) || !option || option.length > 100) {
@@ -204,12 +337,12 @@ async function applicationRequest(request, db, subject, operation) {
   if (!mime) return response({ error: 'invalid_document' }, 400);
 
   await db.prepare(
-    "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at,mobile) " +
-    "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
+    "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at,mobile,nationality,contact_address) " +
+    "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
     "AND NOT EXISTS (SELECT 1 FROM employees WHERE line_user_id = ?) ON CONFLICT(line_user_id) DO NOTHING"
   ).bind(crypto.randomUUID(), subject, firstName, lastName, nickname, birthDate || null,
-    birthDate && data.birthdayGreeting === true ? 1 : 0, gender || null, option, data.documentType, mime,
-    bytes.buffer, new Date().toISOString(), mobile, option, subject).run();
+    0, gender || null, option, data.documentType, mime,
+    bytes.buffer, new Date().toISOString(), mobile, nationality, contactAddress, option, subject).run();
   const saved = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
     .bind(subject).first();
   return saved ? response({ application: saved }) : response({ error: 'invalid_branch_option' }, 409);
@@ -676,7 +809,7 @@ async function employeeProfile(request, env, employee, subject, operation) {
   const registrationOnly = !review && staffOnboardingOnly(env);
   if (operation === 'self-profile' && registrationOnly) {
     const registration = await db.prepare(`SELECT a.first_name,a.last_name,a.nickname,a.birth_date,a.gender,
-      a.birthday_greeting,a.mobile,a.document_type,o.label AS branch_name
+      a.birthday_greeting,a.mobile,a.contact_address,a.nationality,a.document_type,o.label AS branch_name
       FROM employee_applications a JOIN registration_options o ON o.option_id=a.option_id
       WHERE a.line_user_id=? AND a.status='APPROVED'`).bind(subject).first();
     const approved = available ? await approvedRegistrationProfile(db,employee.employee_code) : null;
@@ -1697,7 +1830,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   }
   if (operation === 'application-list') {
     const { results } = await db.prepare(
-      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile " +
+      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile, a.contact_address, a.nationality " +
       "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
       "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
     ).bind(managementScope(reviewer)).all();
@@ -2085,6 +2218,9 @@ function liffPage(env, previewPage = null) {
   .profile-intro .profile-topline p { margin: .35rem 0 0; color: #345b47; }
   #profile-edit { background: #a6324b; color: white; }
   #profile-form { border-radius: 14px; padding: .9rem; border: 1px solid #ecd1d8; background: #fff8f8; }
+  #registration select, #registration textarea { border-color:#a7c5ac; }
+  #registration [name="option"] optgroup { font-weight:700; color:#175444; }
+  #registration [name="option"] optgroup + optgroup { border-top:1px solid #a7c5ac; }
   #profile-back, #profile-edit { width:auto; margin:.5rem .35rem .5rem 0; }
   .profile-metric { display:inline-block; background:#fff1d8; border-radius:12px;
     color:#5a3d2b; padding:.5rem .8rem; margin-bottom:.5rem; font-weight:700; }
@@ -2305,24 +2441,25 @@ function liffPage(env, previewPage = null) {
     <button id="manager-personal" class="checkout menu-back" type="button" hidden>กลับหน้าลงเวลาของฉัน</button>
   </nav>
   <form class="card" id="registration" hidden>
-    <h2>สมัครพนักงานใหม่</h2>
-    <p class="hint">${registrationPreview ? 'ตัวอย่างฟอร์มสมัคร · ทดลองกรอกได้โดยไม่ส่งข้อมูลหรือเอกสาร' : 'กรอกข้อมูลให้ครบเพื่อให้ฝ่ายบุคคลตรวจสอบ'}</p>
-    <label>สัญชาติ <select name="nationality" required><option value="">เลือกสัญชาติ</option><option value="thai">ไทย</option><option value="other">สัญชาติอื่น</option></select></label>
-    <p class="hint">สัญชาติไทยให้กรอกชื่อ นามสกุล และชื่อเล่นเป็นภาษาไทย ส่วนสัญชาติอื่นให้กรอกภาษาอังกฤษ หรือภาษาไทยถ้ากรอกได้</p>
-    <label>เบอร์มือถือ <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
-    <label>ชื่อ <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
-    <label>นามสกุล <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
-    <label>ชื่อเล่น <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
-    <label>วันเดือนปีเกิด (ไม่บังคับ) <input name="birthDate" type="date" autocomplete="bday"><output></output></label>
-    <label><input name="birthdayGreeting" type="checkbox"> แสดงคำอวยพรเมื่อฉันเช็กอินในวันเกิด</label>
-    <label>เพศ (ไม่บังคับ)
-      <select name="gender"><option value="">ไม่ระบุ</option><option value="man">ชาย</option><option value="woman">หญิง</option><option value="another">เพศอื่น / นอนไบนารี</option></select>
-    </label>
-    <label>สาขาที่สมัคร <select name="option" required></select></label>
-    <label>ประเภทเอกสาร <select name="documentType" required><option value="">เลือกประเภท</option><option value="id_card">บัตรประชาชน</option><option value="passport">พาสปอร์ต</option></select></label>
-    <label>แนบเอกสาร <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
-    <p class="hint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
-    <button type="submit">ส่งใบสมัคร</button>
+    <h2 data-registration-text="title">สมัครพนักงานใหม่</h2>
+    ${registrationPreview ? '<p class="hint">ตัวอย่างฟอร์ม · ข้อมูลที่กรอกจะไม่ถูกส่ง</p>' : ''}
+    <label><span data-registration-text="nationality">สัญชาติ</span> <select name="nationality" required><option data-registration-text="pickNationality" value="">เลือกสัญชาติ</option>
+      <option value="thai">ไทย</option><option value="lao">ລາວ · ลาว</option><option value="myanmar">မြန်မာ · พม่า</option>
+    </select></label>
+    <label id="registration-language" hidden><span data-registration-text="language">ภาษาของแบบฟอร์ม</span> <select name="formLanguage"></select></label>
+    <label><span data-registration-text="branch">สังกัด</span> <select name="option" required></select></label>
+    <p class="hint" data-registration-text="nameHint">กรอกชื่อ นามสกุล และชื่อเล่นเป็นภาษาไทย</p>
+    <label><span data-registration-text="first">ชื่อ</span> <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
+    <label><span data-registration-text="last">นามสกุล</span> <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
+    <label><span data-registration-text="nick">ชื่อเล่น</span> <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
+    <label><span data-registration-text="gender">เพศ</span> <select name="gender"><option data-registration-text="pickGender" value="">เลือกเพศ</option><option data-registration-text="man" value="man">ชาย</option><option data-registration-text="woman" value="woman">หญิง</option><option data-registration-text="lgbtq" value="another">LGBTQ</option></select></label>
+    <label><span data-registration-text="birth">วันเดือนปีเกิด</span> <input name="birthDate" type="date" autocomplete="bday"></label>
+    <label><span data-registration-text="mobile">เบอร์มือถือ</span> <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
+    <label><span data-registration-text="address">ที่อยู่ที่ติดต่อได้</span> <textarea name="contactAddress" autocomplete="street-address" maxlength="500" required></textarea></label>
+    <label><span data-registration-text="document">ประเภทเอกสาร</span> <select name="documentType" required><option data-registration-text="pickDocument" value="">เลือกประเภท</option><option data-registration-text="idCard" value="id_card">บัตรประชาชน</option><option data-registration-text="passport" value="passport">หนังสือเดินทาง</option></select></label>
+    <label><span data-registration-text="attachment">แนบเอกสาร</span> <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
+    <p class="hint" data-registration-text="fileHint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
+    <button type="submit" data-registration-text="submit">ส่งใบสมัคร</button>
     <p id="registration-preview-result" role="status"></p>
   </form>
   <form class="card" id="pair" hidden>
@@ -2724,6 +2861,40 @@ renew.addEventListener('click', () => {
 });
 const pair = document.getElementById('pair');
 const registration = document.getElementById('registration');
+const registrationCopy = ${JSON.stringify(registrationStrings)};
+const registrationFields = registration.elements;
+let registrationBranches = [];
+const registrationLanguages = {thai:'th',lao:'lo',myanmar:'my'};
+const registrationLanguageLabels = {th:'ไทย',lo:'ລາວ',my:'မြန်မာ',en:'English'};
+function renderRegistration() {
+  const lang = registrationFields.formLanguage.value || 'th';
+  const copy = registrationCopy[lang];
+  registration.lang = lang;
+  for (const node of registration.querySelectorAll('[data-registration-text]')) {
+    node.textContent = copy[node.dataset.registrationText];
+  }
+  const selected = registrationFields.option.value;
+  registrationFields.option.replaceChildren(new Option(copy.pickBranch,''));
+  for (const [code,key] of [[null,'office'],['PIKMEE','pikmee'],['CADO','cado']]) {
+    const branches = registrationBranches.filter(item => item.employer_code === code);
+    if (!branches.length) continue;
+    const group = document.createElement('optgroup');
+    group.label = copy[key];
+    for (const item of branches) group.append(new Option(code === null ? copy.office : item.label,item.option_id));
+    if (registrationFields.option.children.length > 1) registrationFields.option.append(document.createElement('hr'));
+    registrationFields.option.append(group);
+  }
+  registrationFields.option.value = selected;
+}
+registration.addEventListener('change', event => {
+  if (event.target === registrationFields.formLanguage) { renderRegistration(); return; }
+  if (event.target !== registrationFields.nationality) return;
+  const native = registrationLanguages[registrationFields.nationality.value] || 'th';
+  const choices = native === 'th' ? ['th'] : [native,'en'];
+  registrationFields.formLanguage.replaceChildren(...choices.map(lang => new Option(registrationLanguageLabels[lang],lang)));
+  document.getElementById('registration-language').hidden = choices.length < 2;
+  renderRegistration();
+});
 const applicationReview = document.getElementById('application-review');
 const applicationList = document.getElementById('application-list');
 
@@ -2738,7 +2909,7 @@ async function loadApplicationReview() {
     const item = document.createElement('article');
     item.className = 'card';
     const name = document.createElement('p');
-    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label + (application.mobile ? ' · โทร ' + application.mobile : '');
+    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label + (application.mobile ? ' · โทร ' + application.mobile : '') + (application.contact_address ? ' · ที่อยู่ ' + application.contact_address : '');
     item.append(name);
     const download = document.createElement('button');
     download.type = 'button';
@@ -2814,21 +2985,22 @@ async function showRegistration() {
     status.textContent = 'ยังไม่มีสาขาเปิดรับสมัคร กรุณาติดต่อผู้ดูแล';
     return;
   }
-  registration.elements.option.replaceChildren(new Option('เลือกสาขา', ''));
-  for (const item of data.options) registration.elements.option.add(new Option(item.label, item.option_id));
+  registrationBranches = data.options;
+  renderRegistration();
   registration.hidden = false;
   status.textContent = 'ยืนยัน LINE แล้ว กรอกใบสมัครได้เลย';
 }
 registration.addEventListener('submit', async event => {
   event.preventDefault();
   const fields = registration.elements;
+  const copy = registrationCopy[fields.formLanguage.value || 'th'];
   if (registrationPreviewMode) {
-    document.getElementById('registration-preview-result').textContent = 'ตัวอย่าง: กรอกครบแล้ว ไม่มีการส่งใบสมัคร';
+    document.getElementById('registration-preview-result').textContent = 'ตัวอย่าง · ' + copy.sent;
     return;
   }
   const file = fields.document.files[0];
   if (!file || file.size > 750000) {
-    status.textContent = 'กรุณาเลือกเอกสารขนาดไม่เกิน 750 KB';
+    status.textContent = copy.fileHint;
     return;
   }
   const submit = registration.querySelector('button');
@@ -2842,24 +3014,21 @@ registration.addEventListener('submit', async event => {
       body: JSON.stringify({
         firstName: fields.firstName.value, lastName: fields.lastName.value, nickname: fields.nickname.value,
         mobile: fields.mobile.value, nationality: fields.nationality.value,
-        birthDate: fields.birthDate.value, birthdayGreeting: fields.birthdayGreeting.checked,
+        birthDate: fields.birthDate.value, contactAddress: fields.contactAddress.value,
         gender: fields.gender.value, option: fields.option.value, documentType: fields.documentType.value,
         documentBase64: btoa(binary),
       }),
     });
     const data = await result.json();
     if (!result.ok) {
-      status.textContent = ({
-        invalid_mobile:'กรุณาตรวจเบอร์มือถือแล้วลองอีกครั้ง',
-        invalid_name_language:'กรุณากรอกชื่อ นามสกุล และชื่อเล่นตามภาษาที่ระบุ',
-      })[data.error] || 'ส่งใบสมัครไม่ได้ ตรวจวันเกิด สาขา และประเภทไฟล์ แล้วลองอีกครั้ง';
+      status.textContent = data.error === 'invalid_name_language' ? copy.nameHint : copy.error;
       return;
     }
     registration.reset();
     registration.hidden = true;
-    status.textContent = applicationStatus[data.application.status];
+    status.textContent = copy.sent;
   } catch {
-    status.textContent = 'ยังยืนยันการส่งไม่ได้ กดส่งอีกครั้งเพื่อตรวจผล';
+    status.textContent = copy.error;
   } finally { submit.disabled = false; }
 });
 const attendance = document.getElementById('test-attendance');
@@ -3066,9 +3235,8 @@ async function loadSelfProfile() {
       const fields = staffFields([
         ['ชื่อ',item.first_name],['นามสกุล',item.last_name],['ชื่อเล่น',item.nickname],
         ['วันเกิด',item.birth_date],['เพศ',({man:'ชาย',woman:'หญิง',another:'เพศอื่น / นอนไบนารี'})[item.gender]],
-        ['เบอร์มือถือ',item.mobile],['สาขาที่สมัคร',item.branch_name],
+        ['เบอร์มือถือ',item.mobile],['ที่อยู่ที่ติดต่อได้',item.contact_address],['สัญชาติ',({thai:'ไทย',lao:'ลาว',myanmar:'พม่า'})[item.nationality]],['สาขาที่สมัคร',item.branch_name],
         ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'พาสปอร์ต'})[item.document_type]],
-        ['คำอวยพรวันเกิด',item.birthday_greeting == null ? '' : item.birthday_greeting ? 'เปิด' : 'ปิด'],
       ], true);
       fields.classList.add('profile-table');
       summary.append(fields);
@@ -5353,8 +5521,14 @@ if (registrationPreviewMode) {
   document.getElementById('welcome').hidden = true;
   languageSelect.hidden = true;
   registration.hidden = false;
-  registration.elements.option.replaceChildren(new Option('เลือกสาขา',''), new Option('ออฟฟิศ','test-office'),
-    new Option('พิคมี ชิดลม','demo-pikmee'), new Option('คาโด้ ลาดพร้าว','demo-cado'));
+  registrationBranches = [
+    {option_id:'test-office', label:'ออฟฟิศ', employer_code:null},
+    {option_id:'demo-pikmee', label:'พิคมี ชิดลม', employer_code:'PIKMEE'},
+    {option_id:'demo-pikmee-lp', label:'พิคมี ลาดพร้าว', employer_code:'PIKMEE'},
+    {option_id:'demo-cado', label:'คาโด้ ลาดพร้าว', employer_code:'CADO'},
+    {option_id:'demo-cado-pk', label:'คาโด้ ปิ่นเกล้า', employer_code:'CADO'},
+  ];
+  renderRegistration();
   registration.elements.document.disabled = true;
 } else if (profilePreviewMode) {
   document.getElementById('account-status').hidden = true;

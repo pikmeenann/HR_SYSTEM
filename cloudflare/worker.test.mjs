@@ -92,6 +92,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0012_attendance_adjustments.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0017_leave_approval_routing.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('./migrations/0018_registration_mobile_office_gps.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0019_registration_nationality_address.sql',import.meta.url),'utf8'));
   db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
   db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
@@ -301,7 +302,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(registration.options[0].label, 'ออฟฟิศ');
   assert.equal(db.prepare('SELECT employer_code FROM registration_options WHERE option_id = ?').get('test-office').employer_code, null);
   const application = {
-    mobile:'0812345678', nationality:'other', firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
+    mobile:'0812345678', nationality:'lao', contactAddress:'Example address', firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
     birthDate: '2000-12-10', birthdayGreeting: true,
     documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
   };
@@ -314,6 +315,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   }
   const applied = await (await api('registration', 'applicant-token', application)).json();
   assert.equal(applied.application.status, 'PENDING');
+  assert.deepEqual({...db.prepare("SELECT nationality,contact_address,birthday_greeting FROM employee_applications WHERE line_user_id='applicant-line'").get()},
+    {nationality:'lao',contact_address:'Example address',birthday_greeting:0});
+  db.exec("UPDATE employee_applications SET birthday_greeting=1 WHERE line_user_id='applicant-line'");
   assert.deepEqual(await (await api('registration', 'applicant-token', application)).json(), applied);
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM employee_applications').get().count, 1);
   assert.deepEqual(Object.keys(applied.application).sort(), ['application_id', 'status']);
@@ -622,7 +626,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     [{source:'staging', people:1, amount_satang:24575}]);
 
   const officeLeadResponse = await api('registration','office-lead-token',{
-    mobile:'0812345678', nationality:'other', firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
+    mobile:'0812345678', nationality:'lao', contactAddress:'Example address', firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
     documentType:'passport', documentBase64:btoa('%PDF-1.7 synthetic'),
   });
   const officeLeadApplication = await officeLeadResponse.json();
