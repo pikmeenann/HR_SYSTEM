@@ -91,6 +91,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0011_staff_access_history.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0012_attendance_adjustments.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0017_leave_approval_routing.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0018_registration_mobile_office_gps.sql',import.meta.url),'utf8'));
   db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
   db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
@@ -300,11 +301,17 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(registration.options[0].label, 'ออฟฟิศ');
   assert.equal(db.prepare('SELECT employer_code FROM registration_options WHERE option_id = ?').get('test-office').employer_code, null);
   const application = {
-    firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
+    mobile:'0812345678', nationality:'other', firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
     birthDate: '2000-12-10', birthdayGreeting: true,
     documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
   };
   assert.equal((await api('registration', 'applicant-token', { ...application, birthDate: '2026-02-30' })).status, 400);
+  for (const [change,error] of [[{mobile:''},'invalid_mobile'],[{nationality:'thai'},'invalid_name_language'],
+    [{nickname:'မြန်မာ'},'invalid_name_language']]) {
+    const invalid = await api('registration','applicant-token',{...application,...change});
+    assert.equal(invalid.status,400);
+    assert.equal((await invalid.json()).error,error);
+  }
   const applied = await (await api('registration', 'applicant-token', application)).json();
   assert.equal(applied.application.status, 'PENDING');
   assert.deepEqual(await (await api('registration', 'applicant-token', application)).json(), applied);
@@ -615,7 +622,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     [{source:'staging', people:1, amount_satang:24575}]);
 
   const officeLeadResponse = await api('registration','office-lead-token',{
-    firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
+    mobile:'0812345678', nationality:'other', firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
     documentType:'passport', documentBase64:btoa('%PDF-1.7 synthetic'),
   });
   const officeLeadApplication = await officeLeadResponse.json();
@@ -625,6 +632,16 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('application-review','owner-token',leadApproval)).status,200);
   const lead = db.prepare("SELECT employee_code,payroll_group,role FROM employees WHERE line_user_id='office-lead-line'").get();
   assert.equal(lead.role,'MANAGER');
+  const leadClock = {action:'CHECK_IN',key:'00000000-0000-0000-0000-000000000888'};
+  for (const [evidence,error] of [[{},'gps_accuracy_required'],
+    [{latitude:14.0846,longitude:100.629515,accuracy:10},'outside_branch']]) {
+    const invalid = await api('attendance','office-lead-token',{...leadClock,...evidence});
+    assert.equal(invalid.status,422);
+    assert.equal((await invalid.json()).error,error);
+  }
+  assert.equal((await api('attendance','office-lead-token',{
+    ...leadClock,latitude:14.084000,longitude:100.629515,accuracy:10,
+  })).status,200);
   const officeDirectory = await (await api('staff-directory','office-lead-token')).json();
   assert.ok(officeDirectory.employees.length);
   assert.ok(officeDirectory.employees.every(person => person.payroll_group === 'office'));

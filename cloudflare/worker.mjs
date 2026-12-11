@@ -171,14 +171,20 @@ async function applicationRequest(request, db, subject, operation) {
   try { data = JSON.parse(body + decoder.decode()); }
   catch { return response({ error: 'invalid_application' }, 400); }
   const clean = (value) => typeof value === 'string' ? value.trim() : '';
+  const mobile = clean(data?.mobile).replace(/[\s()-]/g, '');
+  const nationality = clean(data?.nationality);
+  const namePattern = nationality === 'thai' ? /^[\p{Script_Extensions=Thai} .'-]+$/u :
+    /^[\p{Script_Extensions=Thai}\p{Script_Extensions=Latin}\p{M} .’'-]+$/u;
   const firstName = clean(data?.firstName);
   const lastName = clean(data?.lastName);
   const nickname = clean(data?.nickname);
   const birthDate = clean(data?.birthDate);
   const gender = clean(data?.gender);
   const option = clean(data?.option);
-  if (![firstName, lastName, nickname].every(value => value && value.length <= 100) ||
-      (gender && !['man', 'woman', 'another'].includes(gender)) ||
+  if (!/^\+?[0-9]{8,15}$/.test(mobile)) return response({error:'invalid_mobile'},400);
+  if (!['thai','other'].includes(nationality) || ![firstName,lastName,nickname].every(value =>
+    value.length <= 100 && /\p{L}/u.test(value) && namePattern.test(value))) return response({error:'invalid_name_language'},400);
+  if ((gender && !['man', 'woman', 'another'].includes(gender)) ||
       !['id_card', 'passport'].includes(data?.documentType) || !option || option.length > 100) {
     return response({ error: 'invalid_application' }, 400);
   }
@@ -198,12 +204,12 @@ async function applicationRequest(request, db, subject, operation) {
   if (!mime) return response({ error: 'invalid_document' }, 400);
 
   await db.prepare(
-    "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at) " +
-    "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
+    "INSERT INTO employee_applications (application_id,line_user_id,first_name,last_name,nickname,birth_date,birthday_greeting,gender,option_id,document_type,document_mime,document_bytes,submitted_at,mobile) " +
+    "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM registration_options WHERE option_id = ? AND active = 1) " +
     "AND NOT EXISTS (SELECT 1 FROM employees WHERE line_user_id = ?) ON CONFLICT(line_user_id) DO NOTHING"
   ).bind(crypto.randomUUID(), subject, firstName, lastName, nickname, birthDate || null,
     birthDate && data.birthdayGreeting === true ? 1 : 0, gender || null, option, data.documentType, mime,
-    bytes.buffer, new Date().toISOString(), option, subject).run();
+    bytes.buffer, new Date().toISOString(), mobile, option, subject).run();
   const saved = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
     .bind(subject).first();
   return saved ? response({ application: saved }) : response({ error: 'invalid_branch_option' }, 409);
@@ -670,7 +676,7 @@ async function employeeProfile(request, env, employee, subject, operation) {
   const registrationOnly = !review && staffOnboardingOnly(env);
   if (operation === 'self-profile' && registrationOnly) {
     const registration = await db.prepare(`SELECT a.first_name,a.last_name,a.nickname,a.birth_date,a.gender,
-      a.birthday_greeting,a.document_type,o.label AS branch_name
+      a.birthday_greeting,a.mobile,a.document_type,o.label AS branch_name
       FROM employee_applications a JOIN registration_options o ON o.option_id=a.option_id
       WHERE a.line_user_id=? AND a.status='APPROVED'`).bind(subject).first();
     const approved = available ? await approvedRegistrationProfile(db,employee.employee_code) : null;
@@ -1691,7 +1697,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   }
   if (operation === 'application-list') {
     const { results } = await db.prepare(
-      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type " +
+      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile " +
       "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
       "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
     ).bind(managementScope(reviewer)).all();
@@ -1954,14 +1960,15 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   };
   if (previous) {
     if (previous.action !== action) return response({ error:'attendance_conflict' }, 409);
-    const nearest = manager && Number.isFinite(previous.latitude) && Number.isFinite(previous.longitude)
+    const nearest = manager && employee.payroll_group !== 'office' && Number.isFinite(previous.latitude) && Number.isFinite(previous.longitude)
       ? await closestRetailBranch(db, previous.latitude, previous.longitude) : null;
     return confirmAttendance(previous, nearest?.name);
   }
 
   const hasCoordinates = [latitude, longitude, accuracy].every(Number.isFinite) &&
     Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180 && accuracy >= 0;
-  if (!manager && (!hasCoordinates || accuracy > 100)) return response({ error:'gps_accuracy_required' }, 422);
+  const requiresBranchLocation = !manager || employee.payroll_group === 'office';
+  if (requiresBranchLocation && (!hasCoordinates || accuracy > 100)) return response({ error:'gps_accuracy_required' }, 422);
   if (manager && !hasCoordinates && [latitude, longitude, accuracy].some(value => value != null)) {
     return response({ error:'gps_accuracy_required' }, 422);
   }
@@ -1981,10 +1988,10 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
       AND NOT EXISTS (SELECT 1 FROM staff_changes p WHERE p.account_code=t.account_code
         AND p.kind='permanent' AND p.start_date<=? AND p.rowid>t.rowid)
     ORDER BY t.rowid DESC LIMIT 1`).bind(employee.employee_code, today, today, today).first() : null;
-  const nearest = manager && hasCoordinates ? await closestRetailBranch(db, latitude, longitude) : null;
-  const attendanceBranch = manager ? nearest?.branch_id ?? employee.home_branch_id :
+  const nearest = manager && !requiresBranchLocation && hasCoordinates ? await closestRetailBranch(db, latitude, longitude) : null;
+  const attendanceBranch = !requiresBranchLocation ? nearest?.branch_id ?? employee.home_branch_id :
     action === 'CHECK_OUT' && latest?.action === 'CHECK_IN' ? latest.branch_id : temporary?.branch_id ?? employee.home_branch_id;
-  if (!manager) {
+  if (requiresBranchLocation) {
     const branch = await db.prepare('SELECT latitude, longitude, radius_m FROM branches WHERE branch_id = ?')
       .bind(attendanceBranch).first();
     if (!branch || ![branch.latitude, branch.longitude, branch.radius_m].every(Number.isFinite) || branch.radius_m <= 0) {
@@ -2300,6 +2307,9 @@ function liffPage(env, previewPage = null) {
   <form class="card" id="registration" hidden>
     <h2>สมัครพนักงานใหม่</h2>
     <p class="hint">${registrationPreview ? 'ตัวอย่างฟอร์มสมัคร · ทดลองกรอกได้โดยไม่ส่งข้อมูลหรือเอกสาร' : 'กรอกข้อมูลให้ครบเพื่อให้ฝ่ายบุคคลตรวจสอบ'}</p>
+    <label>สัญชาติ <select name="nationality" required><option value="">เลือกสัญชาติ</option><option value="thai">ไทย</option><option value="other">สัญชาติอื่น</option></select></label>
+    <p class="hint">สัญชาติไทยให้กรอกชื่อ นามสกุล และชื่อเล่นเป็นภาษาไทย ส่วนสัญชาติอื่นให้กรอกภาษาอังกฤษ หรือภาษาไทยถ้ากรอกได้</p>
+    <label>เบอร์มือถือ <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
     <label>ชื่อ <input name="firstName" autocomplete="given-name" maxlength="100" required></label>
     <label>นามสกุล <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
     <label>ชื่อเล่น <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
@@ -2728,7 +2738,7 @@ async function loadApplicationReview() {
     const item = document.createElement('article');
     item.className = 'card';
     const name = document.createElement('p');
-    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label;
+    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label + (application.mobile ? ' · โทร ' + application.mobile : '');
     item.append(name);
     const download = document.createElement('button');
     download.type = 'button';
@@ -2831,6 +2841,7 @@ registration.addEventListener('submit', async event => {
       method: 'POST', headers: requestHeaders(),
       body: JSON.stringify({
         firstName: fields.firstName.value, lastName: fields.lastName.value, nickname: fields.nickname.value,
+        mobile: fields.mobile.value, nationality: fields.nationality.value,
         birthDate: fields.birthDate.value, birthdayGreeting: fields.birthdayGreeting.checked,
         gender: fields.gender.value, option: fields.option.value, documentType: fields.documentType.value,
         documentBase64: btoa(binary),
@@ -2838,7 +2849,10 @@ registration.addEventListener('submit', async event => {
     });
     const data = await result.json();
     if (!result.ok) {
-      status.textContent = 'ส่งใบสมัครไม่ได้ ตรวจวันเกิด สาขา และประเภทไฟล์ แล้วลองอีกครั้ง';
+      status.textContent = ({
+        invalid_mobile:'กรุณาตรวจเบอร์มือถือแล้วลองอีกครั้ง',
+        invalid_name_language:'กรุณากรอกชื่อ นามสกุล และชื่อเล่นตามภาษาที่ระบุ',
+      })[data.error] || 'ส่งใบสมัครไม่ได้ ตรวจวันเกิด สาขา และประเภทไฟล์ แล้วลองอีกครั้ง';
       return;
     }
     registration.reset();
@@ -2850,6 +2864,7 @@ registration.addEventListener('submit', async event => {
 });
 const attendance = document.getElementById('test-attendance');
 let managerClock = false;
+let mobileManagerClock = false;
 let staffRegistrationPhase = false;
 const pending = new Map();
 const officeWorkday = document.getElementById('office-workday');
@@ -3051,7 +3066,7 @@ async function loadSelfProfile() {
       const fields = staffFields([
         ['ชื่อ',item.first_name],['นามสกุล',item.last_name],['ชื่อเล่น',item.nickname],
         ['วันเกิด',item.birth_date],['เพศ',({man:'ชาย',woman:'หญิง',another:'เพศอื่น / นอนไบนารี'})[item.gender]],
-        ['สาขาที่สมัคร',item.branch_name],
+        ['เบอร์มือถือ',item.mobile],['สาขาที่สมัคร',item.branch_name],
         ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'พาสปอร์ต'})[item.document_type]],
         ['คำอวยพรวันเกิด',item.birthday_greeting == null ? '' : item.birthday_greeting ? 'เปิด' : 'ปิด'],
       ], true);
@@ -5171,7 +5186,7 @@ attendance.addEventListener('click', async event => {
     let payload = pending.get(action);
     if (!payload) {
       status.textContent = 'กำลังอ่านตำแหน่ง…';
-      const location = await (managerClock ? readManagerLocation() : readLocation());
+      const location = await (mobileManagerClock ? readManagerLocation() : readLocation());
       const selfie = managerClock ? undefined : await takeFreshSelfie();
       if (!managerClock && !selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
       payload = { action, key: crypto.randomUUID(), ...location, selfie };
@@ -5207,7 +5222,7 @@ attendance.addEventListener('click', async event => {
       if (result.ok) setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'สำเร็จ ' + time +
-        (managerClock ? (data.closestBranch ? ' · ใกล้ ' + data.closestBranch : ' · ไม่ระบุตำแหน่งสาขา') : '') :
+        (mobileManagerClock ? (data.closestBranch ? ' · ใกล้ ' + data.closestBranch : ' · ไม่ระบุตำแหน่งสาขา') : '') :
         label + 'ไว้แล้วเมื่อ ' + time;
       if (result.ok && data.appreciation) {
         const thankYou = document.createElement('p');
@@ -5292,14 +5307,17 @@ async function checkAccount(startLogin = false) {
       document.getElementById('welcome').hidden = isOwner;
       document.getElementById('account-status').hidden = isOwner;
       managerClock = employee.role === 'MANAGER' && canManageStaff === true;
+      mobileManagerClock = managerClock && employee.payroll_group !== 'office';
       staffRegistrationPhase = employee.role === 'STAFF' && onboardingOnly;
       attendance.hidden = (!managerClock && employee.role !== 'STAFF') || !employee.employee_code.startsWith('TEST-') ||
         !employee.home_branch_id.startsWith('TEST-');
       document.getElementById('manager-personal-links').hidden = !managerClock && employee.role !== 'STAFF';
       document.getElementById('manager-admin').hidden = !managerClock;
-      if (managerClock) {
+      if (mobileManagerClock) {
         document.getElementById('clock-site-hint').textContent = 'ลงเวลาได้ทุกที่ตามสะดวก เมื่ออนุญาตตำแหน่ง ระบบจะแสดงสาขาหน้าร้านที่ใกล้ที่สุด';
         document.getElementById('manual-checkout').hidden = true;
+      } else if (managerClock) {
+        document.getElementById('clock-site-hint').textContent = 'เปิด GPS และลงเวลาภายใน 50 เมตรจากหมุดออฟฟิศ';
       }
       if (!isOwner) greetEmployee(employee);
       if (!attendance.hidden) {
