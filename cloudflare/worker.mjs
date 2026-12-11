@@ -142,6 +142,99 @@ async function readMyEmployee(request, env, operation) {
   return response({ employee });
 }
 
+const registrationAddressFields = [
+  {
+    "key": "house",
+    "limit": 35,
+    "labels": {
+      "th": "เลขที่",
+      "en": "House number",
+      "lo": "ເລກທີ່",
+      "my": "အိမ်အမှတ်"
+    }
+  },
+  {
+    "key": "village",
+    "limit": 18,
+    "labels": {
+      "th": "หมู่",
+      "en": "Moo / Village number",
+      "lo": "ໝູ່",
+      "my": "အုပ်စု / ရွာအမှတ်"
+    }
+  },
+  {
+    "key": "building",
+    "limit": 80,
+    "labels": {
+      "th": "อาคาร / ตึก / คอนโด",
+      "en": "Building / Condo",
+      "lo": "ອາຄານ / ຄອນໂດ",
+      "my": "အဆောက်အအုံ / ကွန်ဒို"
+    }
+  },
+  {
+    "key": "alley",
+    "limit": 58,
+    "labels": {
+      "th": "ซอย",
+      "en": "Soi / Alley",
+      "lo": "ຊອຍ",
+      "my": "လမ်းသွယ်"
+    }
+  },
+  {
+    "key": "road",
+    "limit": 58,
+    "labels": {
+      "th": "ถนน",
+      "en": "Road",
+      "lo": "ຖະໜົນ",
+      "my": "လမ်း"
+    }
+  },
+  {
+    "key": "subdistrict",
+    "limit": 60,
+    "labels": {
+      "th": "แขวง / ตำบล",
+      "en": "Subdistrict",
+      "lo": "ຕາແສງ",
+      "my": "ရပ်ကွက် / အုပ်စု"
+    }
+  },
+  {
+    "key": "district",
+    "limit": 60,
+    "labels": {
+      "th": "เขต / อำเภอ",
+      "en": "District",
+      "lo": "ເມືອງ",
+      "my": "မြို့နယ်"
+    }
+  },
+  {
+    "key": "province",
+    "limit": 60,
+    "labels": {
+      "th": "จังหวัด",
+      "en": "Province",
+      "lo": "ແຂວງ",
+      "my": "ပြည်နယ် / တိုင်း"
+    }
+  },
+  {
+    "key": "postal",
+    "limit": 5,
+    "labels": {
+      "th": "รหัสไปรษณีย์",
+      "en": "Postal code",
+      "lo": "ລະຫັດໄປສະນີ",
+      "my": "စာပို့သင်္ကေတ"
+    }
+  }
+];
+
 const registrationStrings = {
   "th": {
     "title": "สมัครพนักงานใหม่",
@@ -2221,7 +2314,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .profile-intro .profile-topline p { margin: .35rem 0 0; color: #345b47; }
   #profile-edit { background: #a6324b; color: white; }
   #profile-form { border-radius: 14px; padding: .9rem; border: 1px solid #ecd1d8; background: #fff8f8; }
-  #registration textarea[name="contactAddress"] { min-height:8rem; resize:vertical; }
+  .registration-address { min-width:0; margin:.85rem 0; padding:.7rem .8rem .85rem; border:1px solid #a7c5ac; border-radius:12px; }
+  .registration-address legend { padding:0 .35rem; font-weight:700; color:#175444; }
+  .registration-address .hint { margin:0 0 .55rem; }
+  .registration-address .field-grid { gap:.35rem .8rem; }
   #registration select, #registration textarea { border-color:#a7c5ac; }
   #registration [name="option"] optgroup { font-weight:700; color:#175444; }
   #registration [name="option"] optgroup + optgroup { border-top:1px solid #a7c5ac; }
@@ -2459,7 +2555,15 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <label><span data-registration-text="gender">เพศ</span> <select name="gender"><option data-registration-text="pickGender" value="">เลือกเพศ</option><option data-registration-text="man" value="man">ชาย</option><option data-registration-text="woman" value="woman">หญิง</option><option data-registration-text="lgbtq" value="another">LGBTQ</option></select></label>
     <label><span data-registration-text="birth">วันเดือนปีเกิด</span> <input name="birthDate" type="date" autocomplete="bday"></label>
     <label><span data-registration-text="mobile">เบอร์มือถือ</span> <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
-    <label><span data-registration-text="address">ที่อยู่ที่ติดต่อได้</span> <textarea rows="5" name="contactAddress" autocomplete="street-address" maxlength="500" required></textarea></label>
+    <fieldset class="registration-address">
+      <legend data-registration-text="address">ที่อยู่ที่ติดต่อได้</legend>
+      <p class="hint" data-registration-address-hint>กรอกเฉพาะช่องที่มีในที่อยู่ของคุณ</p>
+      <div class="field-grid">
+        ${registrationAddressFields.map(({key,limit,labels}) =>
+          '<label><span data-registration-address="' + key + '">' + labels.th + '</span><input name="address_' + key +
+          '" maxlength="' + limit + '"' + (key === 'postal' ? ' inputmode="numeric" autocomplete="postal-code" pattern="[0-9]{5}"' : '') + '></label>').join('')}
+      </div>
+    </fieldset>
     <label><span data-registration-text="document">ประเภทเอกสาร</span> <select name="documentType" required><option data-registration-text="pickDocument" value="">เลือกประเภท</option><option data-registration-text="idCard" value="id_card">บัตรประชาชน</option><option data-registration-text="passport" value="passport">หนังสือเดินทาง</option></select></label>
     <label><span data-registration-text="attachment">แนบเอกสาร</span> <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
     <p class="hint" data-registration-text="fileHint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
@@ -2867,6 +2971,27 @@ const pair = document.getElementById('pair');
 const registration = document.getElementById('registration');
 const registrationCopy = ${JSON.stringify(registrationStrings)};
 const registrationFields = registration.elements;
+const addressFields = ${JSON.stringify(registrationAddressFields)};
+const addressHints = {
+  th:'กรอกเฉพาะช่องที่มีในที่อยู่ของคุณ',
+  en:'Fill in only the fields that apply to your address.',
+  lo:'ຕື່ມສະເພາະຊ່ອງທີ່ມີໃນທີ່ຢູ່ຂອງທ່ານ',
+  my:'သင့်လိပ်စာနှင့် သက်ဆိုင်သော အကွက်များကိုသာ ဖြည့်ပါ။',
+};
+const addressErrors = {
+  th:'กรุณากรอกที่อยู่ที่ติดต่อได้อย่างน้อยหนึ่งช่อง',
+  en:'Enter at least one part of your contact address.',
+  lo:'ກະລຸນາຕື່ມທີ່ຢູ່ຕິດຕໍ່ຢ່າງໜ້ອຍໜຶ່ງຊ່ອງ',
+  my:'ဆက်သွယ်ရန် လိပ်စာအကွက် အနည်းဆုံးတစ်ခု ဖြည့်ပါ။',
+};
+function formatRegistrationAddress(fields) {
+  const labels = {house:'เลขที่',village:'หมู่',building:'อาคาร',alley:'ซอย',road:'ถนน',
+    subdistrict:'แขวง/ตำบล',district:'เขต/อำเภอ',province:'จังหวัด'};
+  return addressFields.flatMap(({key}) => {
+    const value = fields['address_' + key].value.trim();
+    return value ? [labels[key] ? labels[key] + ' ' + value : value] : [];
+  }).join(' ');
+}
 let registrationBranches = [];
 const registrationLanguages = {thai:'th',lao:'lo',myanmar:'my'};
 const registrationLanguageLabels = {th:'ไทย',lo:'ລາວ',my:'မြန်မာ',en:'English'};
@@ -2877,6 +3002,10 @@ function renderRegistration() {
   for (const node of registration.querySelectorAll('[data-registration-text]')) {
     node.textContent = copy[node.dataset.registrationText];
   }
+  for (const {key,labels} of addressFields) {
+    registration.querySelector('[data-registration-address="' + key + '"]').textContent = labels[lang];
+  }
+  registration.querySelector('[data-registration-address-hint]').textContent = addressHints[lang];
   const selected = registrationFields.option.value;
   registrationFields.option.replaceChildren(new Option(copy.pickBranch,''));
   for (const [code,key] of [[null,'office'],['PIKMEE','pikmee'],['CADO','cado']]) {
@@ -3002,7 +3131,15 @@ async function showRegistration() {
 registration.addEventListener('submit', async event => {
   event.preventDefault();
   const fields = registration.elements;
-  const copy = registrationCopy[fields.formLanguage.value || 'th'];
+  const lang = fields.formLanguage.value || 'th';
+  const copy = registrationCopy[lang];
+  const contactAddress = formatRegistrationAddress(fields);
+  if (!contactAddress) {
+    document.getElementById('registration-preview-result').textContent = addressErrors[lang];
+    fields.address_house.focus();
+    return;
+  }
+  document.getElementById('registration-preview-result').textContent = '';
   if (registrationPreviewMode) {
     document.getElementById('registration-preview-result').textContent = 'ตัวอย่าง · ' + copy.sent;
     return;
@@ -3023,7 +3160,7 @@ registration.addEventListener('submit', async event => {
       body: JSON.stringify({
         firstName: fields.firstName.value, lastName: fields.lastName.value, nickname: fields.nickname.value,
         mobile: fields.mobile.value, nationality: fields.nationality.value,
-        birthDate: fields.birthDate.value, contactAddress: fields.contactAddress.value,
+        birthDate: fields.birthDate.value, contactAddress,
         gender: fields.gender.value, option: fields.option.value, documentType: fields.documentType.value,
         documentBase64: btoa(binary),
       }),
