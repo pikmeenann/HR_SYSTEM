@@ -273,15 +273,18 @@ const registrationStrings = {
   }
 };
 
+async function registrationOptions(db) {
+  return (await db.prepare(
+    'SELECT option_id,label,employer_code FROM registration_options WHERE active=1 ORDER BY display_order,option_id'
+  ).all()).results;
+}
+
 async function applicationRequest(request, db, subject, operation) {
   const existing = await db.prepare('SELECT application_id, status FROM employee_applications WHERE line_user_id = ?')
     .bind(subject).first();
   if (existing) return response({ application: existing });
   if (operation === 'registration-options') {
-    const { results } = await db.prepare(
-      'SELECT option_id, label, employer_code FROM registration_options WHERE active = 1 ORDER BY display_order, option_id'
-    ).all();
-    return response({ options: results });
+    return response({options:await registrationOptions(db)});
   }
   const reader = request.body?.getReader();
   if (!reader) return response({ error: 'invalid_application' }, 400);
@@ -1830,7 +1833,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   }
   if (operation === 'application-list') {
     const { results } = await db.prepare(
-      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile, a.contact_address, a.nationality " +
+      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile, a.contact_address, a.nationality, a.gender, a.birth_date " +
       "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
       "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
     ).bind(managementScope(reviewer)).all();
@@ -2105,7 +2108,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   if (manager && !hasCoordinates && [latitude, longitude, accuracy].some(value => value != null)) {
     return response({ error:'gps_accuracy_required' }, 422);
   }
-  if (!manager) {
+  if (requiresBranchLocation) {
     if (typeof selfie !== 'string' || selfie.length > 200000 || selfie.length % 4 !== 0 ||
         !/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(selfie)) return response({ error:'selfie_required' }, 422);
     const jpeg = atob(selfie);
@@ -2151,7 +2154,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
     "AND EXISTS (SELECT 1 FROM employees WHERE employee_code = ? AND active = 1) " +
     "ON CONFLICT (employee_code, idempotency_key) DO NOTHING"
   ).bind(crypto.randomUUID(), employee.employee_code, key, action, workDate, now.toISOString(),
-    attendanceBranch, latitude ?? null, longitude ?? null, accuracy ?? null, manager ? null : selfie, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN',
+    attendanceBranch, latitude ?? null, longitude ?? null, accuracy ?? null, requiresBranchLocation ? selfie : null, employee.employee_code, workDate, action === 'CHECK_IN' ? '' : 'CHECK_IN',
     action, employee.employee_code, latest?.event_id ?? '', employee.employee_code).run();
 
   const event = await db.prepare(
@@ -2166,7 +2169,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   return confirmAttendance(event, nearest?.name);
 }
 
-function liffPage(env, previewPage = null) {
+function liffPage(env, previewPage = null, previewBranches = []) {
   const profilePreview = previewPage === "profile" || previewPage === "staff-profile";
   const registrationPreview = previewPage === "registration";
   if (env.HR_ENVIRONMENT !== 'staging' || !/^\d+-[A-Za-z0-9]+$/.test(env.HR_LIFF_ID ?? '')) {
@@ -2218,6 +2221,7 @@ function liffPage(env, previewPage = null) {
   .profile-intro .profile-topline p { margin: .35rem 0 0; color: #345b47; }
   #profile-edit { background: #a6324b; color: white; }
   #profile-form { border-radius: 14px; padding: .9rem; border: 1px solid #ecd1d8; background: #fff8f8; }
+  #registration textarea[name="contactAddress"] { min-height:8rem; resize:vertical; }
   #registration select, #registration textarea { border-color:#a7c5ac; }
   #registration [name="option"] optgroup { font-weight:700; color:#175444; }
   #registration [name="option"] optgroup + optgroup { border-top:1px solid #a7c5ac; }
@@ -2455,7 +2459,7 @@ function liffPage(env, previewPage = null) {
     <label><span data-registration-text="gender">เพศ</span> <select name="gender"><option data-registration-text="pickGender" value="">เลือกเพศ</option><option data-registration-text="man" value="man">ชาย</option><option data-registration-text="woman" value="woman">หญิง</option><option data-registration-text="lgbtq" value="another">LGBTQ</option></select></label>
     <label><span data-registration-text="birth">วันเดือนปีเกิด</span> <input name="birthDate" type="date" autocomplete="bday"></label>
     <label><span data-registration-text="mobile">เบอร์มือถือ</span> <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
-    <label><span data-registration-text="address">ที่อยู่ที่ติดต่อได้</span> <textarea name="contactAddress" autocomplete="street-address" maxlength="500" required></textarea></label>
+    <label><span data-registration-text="address">ที่อยู่ที่ติดต่อได้</span> <textarea rows="5" name="contactAddress" autocomplete="street-address" maxlength="500" required></textarea></label>
     <label><span data-registration-text="document">ประเภทเอกสาร</span> <select name="documentType" required><option data-registration-text="pickDocument" value="">เลือกประเภท</option><option data-registration-text="idCard" value="id_card">บัตรประชาชน</option><option data-registration-text="passport" value="passport">หนังสือเดินทาง</option></select></label>
     <label><span data-registration-text="attachment">แนบเอกสาร</span> <input name="document" type="file" accept="image/jpeg,image/png,application/pdf" required></label>
     <p class="hint" data-registration-text="fileHint">รองรับ JPG, PNG และ PDF ขนาดไม่เกิน 750 KB</p>
@@ -2909,8 +2913,13 @@ async function loadApplicationReview() {
     const item = document.createElement('article');
     item.className = 'card';
     const name = document.createElement('p');
-    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ') · ' + application.label + (application.mobile ? ' · โทร ' + application.mobile : '') + (application.contact_address ? ' · ที่อยู่ ' + application.contact_address : '');
-    item.append(name);
+    name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ')';
+    item.append(name,staffFields([
+      ['สัญชาติ',({thai:'ไทย',lao:'ลาว',myanmar:'พม่า'})[application.nationality]],
+      ['สังกัด',application.label],['เพศ',({man:'ชาย',woman:'หญิง',another:'LGBTQ'})[application.gender]],
+      ['วันเกิด',application.birth_date],['เบอร์มือถือ',application.mobile],['ที่อยู่ที่ติดต่อได้',application.contact_address],
+      ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'หนังสือเดินทาง'})[application.document_type]],
+    ],true));
     const download = document.createElement('button');
     download.type = 'button';
     download.textContent = 'ดาวน์โหลดเอกสารสำหรับตรวจ';
@@ -5355,8 +5364,8 @@ attendance.addEventListener('click', async event => {
     if (!payload) {
       status.textContent = 'กำลังอ่านตำแหน่ง…';
       const location = await (mobileManagerClock ? readManagerLocation() : readLocation());
-      const selfie = managerClock ? undefined : await takeFreshSelfie();
-      if (!managerClock && !selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
+      const selfie = mobileManagerClock ? undefined : await takeFreshSelfie();
+      if (!mobileManagerClock && !selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
       payload = { action, key: crypto.randomUUID(), ...location, selfie };
       pending.set(action, payload);
     }
@@ -5485,7 +5494,7 @@ async function checkAccount(startLogin = false) {
         document.getElementById('clock-site-hint').textContent = 'ลงเวลาได้ทุกที่ตามสะดวก เมื่ออนุญาตตำแหน่ง ระบบจะแสดงสาขาหน้าร้านที่ใกล้ที่สุด';
         document.getElementById('manual-checkout').hidden = true;
       } else if (managerClock) {
-        document.getElementById('clock-site-hint').textContent = 'เปิด GPS และลงเวลาภายใน 50 เมตรจากหมุดออฟฟิศ';
+        document.getElementById('clock-site-hint').textContent = 'เปิด GPS และถ่ายเซลฟี่ทั้งตอนเข้าและออก ภายใน 50 เมตรจากหมุดออฟฟิศ';
       }
       if (!isOwner) greetEmployee(employee);
       if (!attendance.hidden) {
@@ -5521,13 +5530,7 @@ if (registrationPreviewMode) {
   document.getElementById('welcome').hidden = true;
   languageSelect.hidden = true;
   registration.hidden = false;
-  registrationBranches = [
-    {option_id:'test-office', label:'ออฟฟิศ', employer_code:null},
-    {option_id:'demo-pikmee', label:'พิคมี ชิดลม', employer_code:'PIKMEE'},
-    {option_id:'demo-pikmee-lp', label:'พิคมี ลาดพร้าว', employer_code:'PIKMEE'},
-    {option_id:'demo-cado', label:'คาโด้ ลาดพร้าว', employer_code:'CADO'},
-    {option_id:'demo-cado-pk', label:'คาโด้ ปิ่นเกล้า', employer_code:'CADO'},
-  ];
+  registrationBranches = ${JSON.stringify(previewBranches).replaceAll("<", "\\u003c")};
   renderRegistration();
   registration.elements.document.disabled = true;
 } else if (profilePreviewMode) {
@@ -5547,7 +5550,7 @@ export default {
     const path = new URL(request.url).pathname;
     if (request.method === 'GET' && path === '/preview/staff-profile') return liffPage(env, 'staff-profile');
     if (request.method === 'GET' && path === '/preview/profile') return liffPage(env, 'profile');
-    if (request.method === 'GET' && path === '/preview/registration') return liffPage(env, 'registration');
+    if (request.method === 'GET' && path === '/preview/registration') return liffPage(env, 'registration', env.HR_DB ? await registrationOptions(env.HR_DB) : []);
     if (request.method === 'GET' && path === '/liff/') return liffPage(env);
     const operation = env.HR_ENVIRONMENT === 'staging' ? new Map([
       ['POST /api/staging/pair', 'pair'],

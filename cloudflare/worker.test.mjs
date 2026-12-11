@@ -303,7 +303,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(db.prepare('SELECT employer_code FROM registration_options WHERE option_id = ?').get('test-office').employer_code, null);
   const application = {
     mobile:'0812345678', nationality:'lao', contactAddress:'Example address', firstName: 'Test', lastName: 'Applicant', nickname: 'Tester', option: 'test-office',
-    birthDate: '2000-12-10', birthdayGreeting: true,
+    birthDate: '2000-12-10', gender:'woman',
     documentType: 'passport', documentBase64: btoa('%PDF-1.7 test'),
   };
   assert.equal((await api('registration', 'applicant-token', { ...application, birthDate: '2026-02-30' })).status, 400);
@@ -332,6 +332,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('application-review', 'manager-token', decisionInput)).status, 409);
   const ownerQueue = await (await api('application-review', 'owner-token')).json();
   assert.equal(ownerQueue.applications[0].label, 'ออฟฟิศ');
+  assert.deepEqual(ownerQueue.applications.map(({nationality,contact_address,mobile,gender,birth_date,document_type}) =>
+    ({nationality,contact_address,mobile,gender,birth_date,document_type})),
+    [{nationality:'lao',contact_address:'Example address',mobile:'0812345678',gender:'woman',birth_date:'2000-12-10',document_type:'passport'}]);
   const documentPath = 'application-document?id=' + applied.application.application_id;
   assert.equal((await api(documentPath, 'manager-token')).status, 404);
   assert.equal((await api(documentPath, 'test-token')).status, 403);
@@ -626,7 +629,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     [{source:'staging', people:1, amount_satang:24575}]);
 
   const officeLeadResponse = await api('registration','office-lead-token',{
-    mobile:'0812345678', nationality:'lao', contactAddress:'Example address', firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
+    mobile:'0812345678', nationality:'myanmar', contactAddress:'Example address', firstName:'Office', lastName:'Lead', nickname:'Lead', option:'test-office',
     documentType:'passport', documentBase64:btoa('%PDF-1.7 synthetic'),
   });
   const officeLeadApplication = await officeLeadResponse.json();
@@ -638,14 +641,23 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(lead.role,'MANAGER');
   const leadClock = {action:'CHECK_IN',key:'00000000-0000-0000-0000-000000000888'};
   for (const [evidence,error] of [[{},'gps_accuracy_required'],
-    [{latitude:14.0846,longitude:100.629515,accuracy:10},'outside_branch']]) {
+    [{latitude:14.0846,longitude:100.629515,accuracy:10,selfie:'/9j/2Q=='},'outside_branch'],
+    [{latitude:14.084,longitude:100.629515,accuracy:10},'selfie_required']]) {
     const invalid = await api('attendance','office-lead-token',{...leadClock,...evidence});
     assert.equal(invalid.status,422);
     assert.equal((await invalid.json()).error,error);
   }
   assert.equal((await api('attendance','office-lead-token',{
-    ...leadClock,latitude:14.084000,longitude:100.629515,accuracy:10,
+    ...leadClock,latitude:14.084000,longitude:100.629515,accuracy:10,selfie:'/9j/2Q==',
   })).status,200);
+  const checkout = {action:'CHECK_OUT',key:'00000000-0000-0000-0000-000000000889'};
+  const gps = {latitude:14.084,longitude:100.629515,accuracy:10};
+  for (const [evidence,error] of [[{},'gps_accuracy_required'],[gps,'selfie_required']]) {
+    const invalid = await api('attendance','office-lead-token',{...checkout,...evidence});
+    assert.equal(invalid.status,422);
+    assert.equal((await invalid.json()).error,error);
+  }
+  assert.equal((await api('attendance','office-lead-token',{...checkout,...gps,selfie:'/9j/2Q=='})).status,200);
   const officeDirectory = await (await api('staff-directory','office-lead-token')).json();
   assert.ok(officeDirectory.employees.length);
   assert.ok(officeDirectory.employees.every(person => person.payroll_group === 'office'));
