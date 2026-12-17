@@ -2476,6 +2476,8 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .legacy-attendance label { max-width: 24rem; }
   #capture { width: min(100% - 24px, 460px); border: 0; border-radius: 20px; padding: 18px; }
   #capture::backdrop { background: #15281bc0; }
+  .selfie-privacy { border:1px solid #d7e8de; border-radius:12px; padding:.65rem .8rem; background:#eef7f1; color:#234b3a; font-size:.875rem; }
+  .selfie-privacy p { margin:.25rem 0 0; }
   #selfie-preview { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #14231a; border-radius: 14px; transform: scaleX(-1); margin: 10px 0; }
   #renew-session { margin-top: 10px; }
   #status:not(:empty) { margin-top: 12px; padding: 12px 14px; border-radius: 14px; background: #eef6e8; overflow-wrap: anywhere; }
@@ -2829,6 +2831,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   <dialog id="capture">
     <h2>ถ่ายเซลฟี่ด้วยกล้องหน้า</h2>
     <p>มองตรง เห็นตาทั้งสองข้าง และให้ใบหน้าอยู่ครบในภาพ</p>
+    <aside class="selfie-privacy" aria-labelledby="selfie-privacy-title">
+      <strong id="selfie-privacy-title">🔒 ความเป็นส่วนตัวของรูปถ่าย</strong>
+      <p>บริษัทเก็บรูปเพื่อใช้เป็นหลักฐานตรวจสอบการลงเวลาเข้า–ออกงาน โดยจำกัดการเข้าถึงเฉพาะผู้มีสิทธิ์ตรวจสอบ สอบถามเรื่องข้อมูลส่วนบุคคลหรือขอใช้สิทธิได้กับฝ่าย HR</p>
+    </aside>
     <video id="selfie-preview" autoplay playsinline muted></video>
     <p id="photo-status" role="status"></p>
     <div class="actions">
