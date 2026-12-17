@@ -2314,6 +2314,20 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .profile-intro .profile-topline p { margin: .35rem 0 0; color: #345b47; }
   #profile-edit { background: #a6324b; color: white; }
   #profile-form { border-radius: 14px; padding: .9rem; border: 1px solid #ecd1d8; background: #fff8f8; }
+  .fruit-header {
+    display:flex; align-items:center; justify-content:space-between; gap:.75rem;
+    padding:.85rem 1rem; margin-bottom:.85rem; border:1px solid #ebd9ae; border-radius:16px;
+    background:radial-gradient(circle at 88% 24%, #fff8dc 0 32px, transparent 33px),
+      linear-gradient(120deg,#edf7df,#fff0ce 70%,#ffe0bd);
+  }
+  .fruit-header h2 { margin:0; }
+  .fruit-header .fruit { font-size:clamp(1.6rem, 6vw, 2.35rem); line-height:1; }
+  #registration input:not([type="file"]), #registration select { min-height:44px; }
+  #registration button[type="submit"] { margin-top:.55rem; }
+  #test-attendance .clock-actions [data-test-action="CHECK_IN"] { background:#215849; color:white; }
+  #test-attendance .clock-actions [data-test-action="CHECK_OUT"] { background:#fff1d4; color:#6b3e1c; border:1px solid #dfbc7e; }
+  .application-card h3 { margin:0 0 .65rem; padding:.6rem .75rem; border-radius:10px; background:#e9f5e8; color:#224e3b; overflow-wrap:anywhere; }
+  .application-card .staff-fields { border-radius:10px; overflow:hidden; border:1px solid #dbe7d7; }
   .registration-address { min-width:0; margin:.85rem 0; padding:.7rem .8rem .85rem; border:1px solid #a7c5ac; border-radius:12px; }
   .registration-address legend { padding:0 .35rem; font-weight:700; color:#175444; }
   .registration-address .hint { margin:0 0 .55rem; }
@@ -2496,8 +2510,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <button id="renew-session" type="button" hidden>เข้าสู่ระบบ LINE ใหม่</button>
   </section>
   <section class="card" id="test-attendance" hidden>
-    <h2>ลงเวลาเข้า–ออก</h2>
-    <p class="hint" id="clock-site-hint">ใช้ตำแหน่งและรูปถ่ายเพื่อบันทึกเวลาเข้า–ออก</p>
+    <div class="fruit-header">
+      <h2>ลงเวลาเข้า–ออก</h2><span class="fruit" aria-hidden="true">🍊</span>
+    </div>
+    <p class="hint" id="clock-site-hint">ก่อนกดลงเวลา ให้เปิดตำแหน่งและเตรียมถ่ายเซลฟี่ทั้งตอนเข้าและออก</p>
     <div class="hint" id="office-workday" hidden></div>
     <p class="hint" id="latest-attendance" hidden></p>
     <div class="actions clock-actions">
@@ -2541,7 +2557,9 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <button id="manager-personal" class="checkout menu-back" type="button" hidden>กลับหน้าลงเวลาของฉัน</button>
   </nav>
   <form class="card" id="registration" hidden>
-    <h2 data-registration-text="title">สมัครพนักงานใหม่</h2>
+    <div class="fruit-header">
+      <h2 data-registration-text="title">สมัครพนักงานใหม่</h2><span class="fruit" aria-hidden="true">🍊🍃</span>
+    </div>
     ${registrationPreview ? '<p class="hint">ตัวอย่างฟอร์ม · ข้อมูลที่กรอกจะไม่ถูกส่ง</p>' : ''}
     <label><span data-registration-text="nationality">สัญชาติ</span> <select name="nationality" required><option data-registration-text="pickNationality" value="">เลือกสัญชาติ</option>
       <option value="thai">ไทย</option><option value="lao">ລາວ · ลาว</option><option value="myanmar">မြန်မာ · พม่า</option>
@@ -3040,8 +3058,8 @@ async function loadApplicationReview() {
   if (!applications.length) applicationList.textContent = 'ยังไม่มีใบสมัครรอตรวจ';
   for (const application of applications) {
     const item = document.createElement('article');
-    item.className = 'card';
-    const name = document.createElement('p');
+    item.className = 'card application-card';
+    const name = document.createElement('h3');
     name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ')';
     item.append(name,staffFields([
       ['สัญชาติ',({thai:'ไทย',lao:'ลาว',myanmar:'พม่า'})[application.nationality]],
