@@ -829,6 +829,15 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(db.prepare("SELECT work_date FROM attendance_events WHERE event_id='REQUEST-old-office-in'").get().work_date,'2026-12-09');
   assert.equal(db.prepare("SELECT action FROM attendance_events WHERE employee_code=? ORDER BY recorded_at DESC LIMIT 1")
     .get(lead.employee_code).action,'CHECK_IN');
+  db.exec(readFileSync(new URL('./migrations/0022_office_breaks.sql',import.meta.url),'utf8'));
+  assert.equal((await onboarding('office-break','retail-token',{action:'START'})).status,403);
+  const startBreak = await (await onboarding('office-break','office-lead-token',{action:'START'})).json();
+  assert.equal(startBreak.break.startedAt,'2026-12-10T01:00:00.000Z');
+  assert.deepEqual(await (await onboarding('office-break','office-lead-token',{action:'START'})).json(),startBreak);
+  t.mock.timers.setTime(Date.parse('2026-12-10T02:01:00Z'));
+  const endBreak = await (await onboarding('office-break','office-lead-token',{action:'END'})).json();
+  assert.equal(endBreak.break.endedAt,'2026-12-10T02:01:00.000Z');
+  assert.equal((await onboarding('office-break','office-lead-token',{action:'START'})).status,409);
 
 
 });

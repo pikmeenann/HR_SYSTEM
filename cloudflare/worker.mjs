@@ -115,6 +115,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'application-list' || operation === 'application-decision' || operation === 'application-document') {
     return reviewApplications(request, env, employee, operation);
   }
+  if (operation === 'office-break') return officeBreak(request, env, employee);
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub, isScopedManager(env, employee));
   if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee, staffOnboardingOnly(env), isScopedManager(env, employee));
   if (operation === 'review-list' || operation === 'review-checkout') {
@@ -1957,6 +1958,39 @@ async function reviewApplications(request, env, reviewer, operation) {
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
+async function officeBreak(request, env, employee) {
+  if (employee.payroll_group !== 'office' || !employee.employee_code.startsWith('TEST-') ||
+    (employee.role !== 'STAFF' && !isScopedManager(env, employee))) {
+    return response({error:'office_break_access_required'},403);
+  }
+  const db = env.HR_DB;
+  const state = () => db.prepare(`SELECT started_at AS startedAt,ended_at AS endedAt FROM office_breaks
+    WHERE employee_code=? AND (ended_at IS NULL OR check_in_id=(SELECT event_id FROM attendance_events
+      WHERE employee_code=? AND action='CHECK_IN' ORDER BY recorded_at DESC,rowid DESC LIMIT 1))
+    ORDER BY ended_at IS NULL DESC,started_at DESC LIMIT 1`).bind(employee.employee_code,employee.employee_code).first();
+  if (request.method === 'GET') return response({break:await state()});
+  const {action} = await request.json().catch(() => ({})) ?? {};
+  const now = new Date().toISOString();
+  if (action === 'START') {
+    const result = await db.prepare(`INSERT OR IGNORE INTO office_breaks(check_in_id,employee_code,started_at)
+      SELECT event_id,employee_code,? FROM attendance_events
+      WHERE employee_code=? AND event_id=(SELECT event_id FROM attendance_events WHERE employee_code=?
+        ORDER BY recorded_at DESC,rowid DESC LIMIT 1)
+      AND action='CHECK_IN' AND work_date=?`)
+      .bind(now,employee.employee_code,employee.employee_code,bangkokWorkDate(new Date(now))).run();
+    const current = await state();
+    return result.meta.changes || (current && !current.endedAt)
+      ? response({break:current}) : response({error:'office_break_start_unavailable'},409);
+  }
+  if (action === 'END') {
+    await db.prepare('UPDATE office_breaks SET ended_at=? WHERE employee_code=? AND ended_at IS NULL')
+      .bind(now,employee.employee_code).run();
+    const current = await state();
+    return current?.endedAt ? response({break:current}) : response({error:'office_break_not_started'},409);
+  }
+  return response({error:'invalid_office_break_action'},400);
+}
+
 const unmatchedCheckin = `NOT EXISTS (SELECT 1 FROM attendance_events o WHERE o.employee_code=i.employee_code
   AND o.work_date=i.work_date AND o.action='CHECK_OUT')`;
 
@@ -2029,13 +2063,24 @@ async function reviewCheckout(request, env, viewer, list) {
   if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
     return response({ error: 'invalid_review' }, 400);
   }
-  const result = await db.prepare(
-    "UPDATE checkout_requests SET decision = ?, reviewed_by = ?, reviewed_at = ? WHERE check_in_id = ? AND decision = 'PENDING' " +
-    "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = checkout_requests.employee_code AND (?='all' OR (e.payroll_group=? AND e.role='STAFF'))) " +
-    "AND (?='REJECTED' OR EXISTS (SELECT 1 FROM attendance_events i WHERE i.event_id=checkout_requests.check_in_id AND " +
-    unmatchedCheckin + "))"
-  ).bind(data.decision, viewer.employee_code, new Date().toISOString(), data.id, managementScope(viewer), viewer.payroll_group, data.decision).run();
-  return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
+  const reviewedAt = new Date().toISOString();
+  const review = db.prepare(
+    "UPDATE checkout_requests SET decision=?,reviewed_by=?,reviewed_at=? WHERE check_in_id=? AND decision='PENDING' " +
+    "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code=checkout_requests.employee_code AND (?='all' OR (e.payroll_group=? AND e.role='STAFF'))) " +
+    "AND (?='REJECTED' OR EXISTS (SELECT 1 FROM attendance_events i WHERE i.event_id=checkout_requests.check_in_id " +
+    "AND i.action='CHECK_IN' AND checkout_requests.requested_checkout_at>i.recorded_at AND " + unmatchedCheckin +
+    " AND NOT EXISTS (SELECT 1 FROM attendance_events n WHERE n.employee_code=i.employee_code AND n.action='CHECK_IN' " +
+    "AND n.recorded_at>i.recorded_at AND n.recorded_at<=checkout_requests.requested_checkout_at)))"
+  ).bind(data.decision,viewer.employee_code,reviewedAt,data.id,managementScope(viewer),viewer.payroll_group,data.decision);
+  const insert = db.prepare(`INSERT OR IGNORE INTO attendance_events
+    (event_id,employee_code,idempotency_key,action,work_date,recorded_at,branch_id)
+    SELECT 'REQUEST-'||i.event_id,i.employee_code,'REQUEST-'||i.event_id,'CHECK_OUT',
+      i.work_date,r.requested_checkout_at,i.branch_id
+    FROM checkout_requests r JOIN attendance_events i ON i.event_id=r.check_in_id
+    WHERE r.check_in_id=? AND r.decision='APPROVED' AND r.reviewed_by=? AND r.reviewed_at=?`)
+    .bind(data.id,viewer.employee_code,reviewedAt);
+  const [result] = await db.batch(data.decision === 'APPROVED' ? [review,insert] : [review]);
+  return result.meta.changes === 1 ? response({decision:data.decision}) : response({error:'review_conflict'},409);
 }
 
 const attendanceMessages = {
@@ -2545,6 +2590,12 @@ function liffPage(env, previewPage = null, previewBranches = []) {
       <button type="button" data-test-action="CHECK_IN">เช็กอิน</button>
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์</button>
     </div>
+    <section id="office-break" class="card" hidden>
+      <h3>เวลาพักออฟฟิศ</h3>
+      <p id="office-break-timer" class="hint"></p>
+      <button id="office-break-toggle" class="checkout" type="button">เริ่มพัก</button>
+      <p id="office-break-status" role="status"></p>
+    </section>
     <div aria-live="polite" aria-atomic="true">
       <p id="clock-status"></p>
       <div id="clock-appreciation" hidden></div>
@@ -3283,6 +3334,57 @@ const attendance = document.getElementById('test-attendance');
 let managerClock = false;
 let mobileManagerClock = false;
 let officeClock = false;
+let officeBreakState = null;
+let officeBreakTimer;
+const officeBreakPanel = document.getElementById('office-break');
+const officeBreakToggle = document.getElementById('office-break-toggle');
+const officeBreakStatus = document.getElementById('office-break-status');
+
+function renderOfficeBreak() {
+  clearTimeout(officeBreakTimer);
+  const active = officeBreakState && !officeBreakState.endedAt;
+  officeBreakPanel.hidden = !officeClock || attendance.hidden;
+  officeBreakToggle.textContent = active ? 'กลับจากพัก' : 'เริ่มพัก';
+  officeBreakToggle.disabled = !active && (!openCheckIn || Boolean(officeBreakState?.endedAt));
+  const timer = document.getElementById('office-break-timer');
+  if (active) {
+    const remaining = Date.parse(officeBreakState.startedAt) + 3600000 - Date.now();
+    timer.textContent = remaining > 0 ? 'เหลือเวลาพัก ' + Math.ceil(remaining/60000) + ' นาที' :
+      'พักครบ 1 ชั่วโมงแล้ว กดกลับจากพักเมื่อกลับถึงที่ทำงาน';
+    if (remaining > 0) officeBreakTimer = setTimeout(renderOfficeBreak,Math.min(remaining,60000));
+  } else {
+    const elapsed = officeBreakState && Date.parse(officeBreakState.endedAt) - Date.parse(officeBreakState.startedAt);
+    timer.textContent = officeBreakState?.endedAt ? 'บันทึกเวลาพัก ' + Math.floor(elapsed/60000) + ' นาที' +
+      (elapsed > 3600000 ? ' · เกิน 1 ชั่วโมง' : '') : 'พักได้ 1 ชั่วโมงหลังเช็กอิน';
+  }
+}
+
+async function loadOfficeBreak() {
+  if (!officeClock || attendance.hidden) return;
+  try {
+    const result = await fetch('/api/staging/office-break',{headers:requestHeaders()});
+    if (!result.ok) throw new Error();
+    officeBreakState = (await result.json()).break;
+    officeBreakStatus.textContent = '';
+    renderOfficeBreak();
+  } catch {
+    officeBreakPanel.hidden = false;
+    officeBreakToggle.disabled = true;
+    officeBreakStatus.textContent = 'โหลดเวลาพักไม่ได้ กรุณาเปิดแอปใหม่';
+  }
+}
+officeBreakToggle.addEventListener('click',async () => {
+  const action = officeBreakState && !officeBreakState.endedAt ? 'END' : 'START';
+  officeBreakToggle.disabled = true;
+  try {
+    const result = await fetch('/api/staging/office-break',{method:'POST',headers:requestHeaders(),body:JSON.stringify({action})});
+    if (!result.ok) throw new Error();
+    officeBreakState = (await result.json()).break;
+    officeBreakStatus.textContent = action === 'START' ? 'บันทึกเวลาเริ่มพักแล้ว' : 'บันทึกเวลากลับจากพักแล้ว';
+  } catch {
+    officeBreakStatus.textContent = 'บันทึกเวลาพักไม่ได้ กรุณาตรวจสถานะเช็กอินแล้วลองอีกครั้ง';
+  } finally { renderOfficeBreak(); }
+});
 let staffRegistrationPhase = false;
 const pending = new Map();
 const officeWorkday = document.getElementById('office-workday');
@@ -5662,6 +5764,7 @@ attendance.addEventListener('click', async event => {
       if (result.ok) {
         setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
         if (action === 'CHECK_IN') showMissedCheckout(data.missed, true);
+        void loadOfficeBreak();
       }
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'สำเร็จ ' + time +
@@ -5770,6 +5873,7 @@ async function checkAccount(startLogin = false) {
         setOpenCheckIn(openCheckIn);
         showMissedCheckout(missed, Boolean(openCheckIn && missed && latestAttendance?.work_date > missed.work_date));
         renderWorkday(officeSchedule, latestAttendance);
+        void loadOfficeBreak();
       }
       renderHrMenu(employee, canManageStaff, canPreviewRoster);
       configureOwnerViews(employee, canManageStaff, canPreviewRoster);
@@ -5859,6 +5963,8 @@ export default {
       ['GET /api/staging/team-attendance-people', 'team-attendance-people'],
       ['GET /api/staging/team-attendance-export', 'team-attendance-export'],
       ['POST /api/staging/attendance', 'attendance'],
+      ['GET /api/staging/office-break', 'office-break'],
+      ['POST /api/staging/office-break', 'office-break'],
       ['POST /api/staging/checkout-request', 'checkout-request'],
       ['GET /api/staging/checkout-review', 'review-list'],
       ['POST /api/staging/checkout-review', 'review-checkout'],
