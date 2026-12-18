@@ -84,7 +84,8 @@ async function readMyEmployee(request, env, operation) {
     return applicationRequest(request, env.HR_DB, identity.sub, operation);
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
-  if (staffOnboardingOnly(env) && deferredStaffOperations.has(operation) && (employee.role === 'STAFF' || (employee.role === 'MANAGER' && ['my-schedule','attendance-history','leave-list','leave-submit','leave-cancel'].includes(operation)))) {
+  if (staffOnboardingOnly(env) && deferredStaffOperations.has(operation) &&
+    !(operation === 'checkout-request' && employee.payroll_group === 'office') && (employee.role === 'STAFF' || (employee.role === 'MANAGER' && ['my-schedule','attendance-history','leave-list','leave-submit','leave-cancel'].includes(operation)))) {
     return response({error:'employee_feature_not_available'},403);
   }
   if (operation === 'legacy-roster-preview') {
@@ -115,7 +116,7 @@ async function readMyEmployee(request, env, operation) {
     return reviewApplications(request, env, employee, operation);
   }
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub, isScopedManager(env, employee));
-  if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee);
+  if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee, staffOnboardingOnly(env));
   if (operation === 'review-list' || operation === 'review-checkout') {
     return reviewCheckout(request, env, employee, operation === 'review-list');
   }
@@ -1955,7 +1956,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
-async function requestCheckout(request, db, employee) {
+async function requestCheckout(request, db, employee, onboardingOnly) {
   if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
   }
@@ -1974,6 +1975,9 @@ async function requestCheckout(request, db, employee) {
   ).bind(employee.employee_code).first();
   if (latest?.action !== 'CHECK_IN' || end <= Date.parse(latest.recorded_at)) {
     return response({ error: 'shift_not_open_or_time_invalid' }, 409);
+  }
+  if (onboardingOnly && Date.now() - Date.parse(latest.recorded_at) < 11 * 3600000) {
+    return response({error:'shift_not_open_or_time_invalid'},409);
   }
   const checkedOut = new Date(end).toISOString();
   await db.prepare(
@@ -5406,12 +5410,14 @@ function setOpenCheckIn(value) {
   openCheckIn = value;
   manual.hidden = managerClock || staffRegistrationPhase || !value;
   reminder.hidden = true;
-  if (managerClock || staffRegistrationPhase || !openCheckIn || !serverClock || dismissedCheckIn === openCheckIn) return;
+  if (managerClock || (staffRegistrationPhase && !officeClock) || !openCheckIn || !serverClock) return;
   const elapsed = serverClock.now + (performance.now() - serverClock.started) - Date.parse(openCheckIn);
   if (!Number.isFinite(elapsed)) return;
   const remaining = 11 * 3600000 - elapsed;
-  if (remaining <= 0) reminder.hidden = false;
-  else reminderTimer = setTimeout(() => setOpenCheckIn(openCheckIn), remaining);
+  if (remaining <= 0) {
+    manual.hidden = false;
+    reminder.hidden = dismissedCheckIn === openCheckIn;
+  } else reminderTimer = setTimeout(() => setOpenCheckIn(openCheckIn), remaining);
 }
 
 document.getElementById('still-working').onclick = () => {
@@ -5615,7 +5621,9 @@ attendance.addEventListener('click', async event => {
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'สำเร็จ ' + time +
         (mobileManagerClock ? (data.closestBranch ? ' · ใกล้ ' + data.closestBranch : ' · ไม่ระบุตำแหน่งสาขา') : '') :
-        label + 'ไว้แล้วเมื่อ ' + time;
+        action === 'CHECK_IN' && data.event.action === 'CHECK_IN'
+          ? 'ยังมีเช็กอินค้างจาก ' + time + ' กรุณาปิดรายการเดิมก่อนเช็กอินใหม่'
+          : label + 'ไว้แล้วเมื่อ ' + time;
       if (result.ok && data.appreciation) {
         const thankYou = document.createElement('p');
         thankYou.textContent = data.appreciation.message;
