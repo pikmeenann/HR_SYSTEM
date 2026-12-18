@@ -3186,6 +3186,16 @@ async function showRegistration() {
   registration.hidden = false;
   status.textContent = 'ยืนยัน LINE แล้ว กรอกใบสมัครได้เลย';
 }
+registration.addEventListener('invalid', event => {
+  const label = event.target.closest('label')?.querySelector('[data-registration-text]')?.textContent;
+  const lang = registrationFields.formLanguage.value || 'th';
+  const message = document.getElementById('registration-preview-result');
+  if (message.textContent) return;
+  message.textContent = label ? registrationCopy[lang].error + ' · ' + label : registrationCopy[lang].error;
+},true);
+registration.addEventListener('input', () => {
+  document.getElementById('registration-preview-result').textContent = '';
+});
 registration.addEventListener('submit', async event => {
   event.preventDefault();
   const fields = registration.elements;
@@ -3208,13 +3218,16 @@ registration.addEventListener('submit', async event => {
     document.getElementById('registration-preview-result').textContent = 'ตัวอย่าง · ' + copy.sent;
     return;
   }
+  const feedback = document.getElementById('registration-preview-result');
   const file = fields.document.files[0];
   if (!file || file.size > 750000) {
-    status.textContent = copy.fileHint;
+    feedback.textContent = copy.fileHint;
+    fields.document.focus();
     return;
   }
-  const submit = registration.querySelector('button');
+  const submit = registration.querySelector('button[type="submit"]');
   submit.disabled = true;
+  feedback.textContent = ({th:'กำลังส่งใบสมัคร…',en:'Submitting application…',lo:'ກຳລັງສົ່ງໃບສະໝັກ…',my:'လျှောက်လွှာ တင်နေပါသည်…'})[lang];
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     let binary = '';
@@ -3231,19 +3244,20 @@ registration.addEventListener('submit', async event => {
     });
     const data = await result.json();
     if (!result.ok) {
-      status.textContent = data.error === 'invalid_name_language' ? copy.nameHint : copy.error;
+      feedback.textContent = data.error === 'invalid_name_language' ? copy.nameHint : data.error === 'document_too_large' ? copy.fileHint : copy.error;
       return;
     }
     registration.reset();
     registration.hidden = true;
     status.textContent = copy.sent;
   } catch {
-    status.textContent = copy.error;
+    feedback.textContent = copy.error;
   } finally { submit.disabled = false; }
 });
 const attendance = document.getElementById('test-attendance');
 let managerClock = false;
 let mobileManagerClock = false;
+let officeClock = false;
 let staffRegistrationPhase = false;
 const pending = new Map();
 const officeWorkday = document.getElementById('office-workday');
@@ -5508,13 +5522,13 @@ function takeFreshSelfie() {
   });
 }
 
-function readLocation() {
+function readLocation(preferPrecise) {
   if (!navigator.geolocation) {
     return Promise.reject(new Error('เบราว์เซอร์นี้อ่านตำแหน่งไม่ได้ กรุณาเปิดลิงก์ใน LINE บนมือถือ'));
   }
   const messages = {
-    1: 'ระบบถูกปฏิเสธสิทธิ์ตำแหน่ง กรุณาเปิด Location ใน Windows และอนุญาตให้เว็บไซต์อ่านตำแหน่ง',
-    2: 'เครื่องยังระบุตำแหน่งไม่ได้ ลองเปิด Wi-Fi และเปิด Location ใน Windows หรือใช้ LINE บนมือถือที่สาขา',
+    1: 'ระบบถูกปฏิเสธสิทธิ์ตำแหน่ง กรุณาเปิดตำแหน่งบนมือถือและอนุญาตให้ LINE ใช้ตำแหน่งแบบแม่นยำ',
+    2: 'เครื่องยังระบุตำแหน่งไม่ได้ ลองเปิด Wi-Fi และตำแหน่งแบบแม่นยำ แล้วออกไปจุดที่เปิดโล่ง',
     3: 'รอตำแหน่งนานเกินไป ลองใหม่ใกล้หน้าต่าง หรือใช้ LINE บนมือถือที่สาขา',
   };
   return new Promise((resolve, reject) => {
@@ -5537,7 +5551,7 @@ function readLocation() {
       },
       { enableHighAccuracy, timeout: enableHighAccuracy ? 15000 : 6000, maximumAge: 0 },
     );
-    read(false);
+    read(preferPrecise);
   });
 }
 function readManagerLocation() {
@@ -5564,7 +5578,7 @@ attendance.addEventListener('click', async event => {
     let payload = pending.get(action);
     if (!payload) {
       status.textContent = 'กำลังอ่านตำแหน่ง…';
-      const location = await (mobileManagerClock ? readManagerLocation() : readLocation());
+      const location = await (mobileManagerClock ? readManagerLocation() : readLocation(officeClock));
       const selfie = mobileManagerClock ? undefined : await takeFreshSelfie();
       if (!mobileManagerClock && !selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
       payload = { action, key: crypto.randomUUID(), ...location, selfie };
@@ -5616,8 +5630,8 @@ attendance.addEventListener('click', async event => {
       }
     } else {
       const messages = {
-        attendance_conflict: 'ยังเช็กเอาต์ไม่ได้ กรุณาเช็กอินก่อน',
-        outside_branch: 'อยู่นอกรัศมีสาขา กรุณาเข้าใกล้จุดลงเวลาแล้วลองใหม่',
+        attendance_conflict: action === 'CHECK_IN' ? 'ยังเช็กอินรายการนี้ไม่ได้ กรุณาตรวจรายการล่าสุดก่อน' : 'ยังเช็กเอาต์ไม่ได้ กรุณาเช็กอินก่อน',
+        outside_branch: officeClock ? 'GPS อ่านตำแหน่งอยู่นอกรัศมี 50 เมตร ลองเปิดตำแหน่งแบบแม่นยำแล้วลงเวลาใกล้หมุดออฟฟิศ' : 'อยู่นอกรัศมีสาขา กรุณาเข้าใกล้จุดลงเวลาแล้วลองใหม่',
         gps_accuracy_required: 'ตำแหน่งยังคลาดเคลื่อน กรุณาไปจุดที่เปิดโล่งแล้วลองใหม่',
         branch_gps_unavailable: 'ยังไม่ได้ตั้งพิกัดสำหรับสาขานี้',
         selfie_required: 'ระบบยังรับรูปไม่สำเร็จ กรุณาถ่ายใหม่',
@@ -5686,6 +5700,7 @@ async function checkAccount(startLogin = false) {
       document.getElementById('account-status').hidden = isOwner;
       managerClock = employee.role === 'MANAGER' && canManageStaff === true;
       mobileManagerClock = managerClock && employee.payroll_group !== 'office';
+      officeClock = employee.payroll_group === 'office';
       staffRegistrationPhase = employee.role === 'STAFF' && onboardingOnly;
       attendance.hidden = (!managerClock && employee.role !== 'STAFF') || !employee.employee_code.startsWith('TEST-') ||
         !employee.home_branch_id.startsWith('TEST-');
