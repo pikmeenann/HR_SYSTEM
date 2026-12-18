@@ -2329,6 +2329,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .application-card h3 { margin:0 0 .65rem; padding:.6rem .75rem; border-radius:10px; background:#e9f5e8; color:#224e3b; overflow-wrap:anywhere; }
   .application-card .staff-fields { border-radius:10px; overflow:hidden; border:1px solid #dbe7d7; }
   .registration-address { min-width:0; margin:.85rem 0; padding:.7rem .8rem .85rem; border:1px solid #a7c5ac; border-radius:12px; }
+  .registration-birthday { display:grid; grid-template-columns:minmax(0, .7fr) minmax(0, 1.5fr) minmax(0, 1fr); gap:.5rem; }
   .registration-address legend { padding:0 .35rem; font-weight:700; color:#175444; }
   .registration-address .hint { margin:0 0 .55rem; }
   .registration-address .field-grid { gap:.35rem .8rem; }
@@ -2573,7 +2574,16 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <label><span data-registration-text="last">นามสกุล</span> <input name="lastName" autocomplete="family-name" maxlength="100" required></label>
     <label><span data-registration-text="nick">ชื่อเล่น</span> <input name="nickname" autocomplete="nickname" maxlength="100" required></label>
     <label><span data-registration-text="gender">เพศ</span> <select name="gender"><option data-registration-text="pickGender" value="">เลือกเพศ</option><option data-registration-text="man" value="man">ชาย</option><option data-registration-text="woman" value="woman">หญิง</option><option data-registration-text="lgbtq" value="another">LGBTQ</option></select></label>
-    <label><span data-registration-text="birth">วันเดือนปีเกิด</span> <input name="birthDate" type="date" autocomplete="bday"></label>
+    <fieldset class="registration-address">
+      <legend data-registration-text="birth">วันเดือนปีเกิด</legend>
+      <div class="registration-birthday">
+        <label><span data-birthday-text="day">วัน</span><select name="birthDay" autocomplete="bday-day">
+          <option value="">—</option>${Array.from({length:31},(_,index)=>'<option>'+ (index+1) +'</option>').join('')}
+        </select></label>
+        <label><span data-birthday-text="month">เดือน</span><select name="birthMonth" autocomplete="bday-month"></select></label>
+        <label><span data-birthday-text="year">ปี (ค.ศ.)</span><input name="birthYear" inputmode="numeric" maxlength="4" autocomplete="bday-year"></label>
+      </div>
+    </fieldset>
     <label><span data-registration-text="mobile">เบอร์มือถือ</span> <input name="mobile" type="tel" autocomplete="tel" maxlength="24" required></label>
     <fieldset class="registration-address">
       <legend data-registration-text="address">ที่อยู่ที่ติดต่อได้</legend>
@@ -3019,10 +3029,34 @@ function formatRegistrationAddress(fields) {
 let registrationBranches = [];
 const registrationLanguages = {thai:'th',lao:'lo',myanmar:'my'};
 const registrationLanguageLabels = {th:'ไทย',lo:'ລາວ',my:'မြန်မာ',en:'English'};
+const birthdayCopy = {
+  th:{day:'วัน',month:'เดือน',year:'ปี (ค.ศ.)',error:'กรุณาตรวจวัน เดือน และปีเกิด (ค.ศ.)'},
+  en:{day:'Day',month:'Month',year:'Year (AD)',error:'Check the day, month and year of birth.'},
+  lo:{day:'ວັນ',month:'ເດືອນ',year:'ປີ (ຄ.ສ.)',error:'ກະລຸນາກວດວັນ, ເດືອນ ແລະປີເກີດ.'},
+  my:{day:'ရက်',month:'လ',year:'နှစ် (AD)',error:'မွေးသက္ကရာဇ် ရက်၊ လ၊ နှစ်ကို စစ်ပါ။'},
+};
+function registrationBirthDate(fields) {
+  const [day, month, year] = [fields.birthDay.value, fields.birthMonth.value, fields.birthYear.value.trim()];
+  if (!day && !month && !year) return '';
+  if (!day || !month || !/^[0-9]{4}$/.test(year) || +year < 1900) return null;
+  const date = year+'-'+month.padStart(2,'0')+'-'+day.padStart(2,'0');
+  const parsed = new Date(date+'T00:00:00Z');
+  const today = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0,10) === date && date <= today ? date : null;
+}
 function renderRegistration() {
   const lang = registrationFields.formLanguage.value || 'th';
   const copy = registrationCopy[lang];
   registration.lang = lang;
+  const month = registrationFields.birthMonth;
+  const selectedMonth = month.value;
+  const formatter = new Intl.DateTimeFormat(lang,{month:'short',timeZone:'UTC',calendar:'gregory'});
+  month.replaceChildren(new Option('—',''),...Array.from({length:12},(_,index)=>
+    new Option(formatter.format(new Date(Date.UTC(2000,index,1))),String(index+1))));
+  month.value = selectedMonth;
+  for (const node of registration.querySelectorAll('[data-birthday-text]')) {
+    node.textContent = birthdayCopy[lang][node.dataset.birthdayText];
+  }
   for (const node of registration.querySelectorAll('[data-registration-text]')) {
     node.textContent = copy[node.dataset.registrationText];
   }
@@ -3157,6 +3191,12 @@ registration.addEventListener('submit', async event => {
   const fields = registration.elements;
   const lang = fields.formLanguage.value || 'th';
   const copy = registrationCopy[lang];
+  const birthDate = registrationBirthDate(fields);
+  if (birthDate === null) {
+    document.getElementById('registration-preview-result').textContent = birthdayCopy[lang].error;
+    fields.birthDay.focus();
+    return;
+  }
   const contactAddress = formatRegistrationAddress(fields);
   if (!contactAddress) {
     document.getElementById('registration-preview-result').textContent = addressErrors[lang];
@@ -3184,7 +3224,7 @@ registration.addEventListener('submit', async event => {
       body: JSON.stringify({
         firstName: fields.firstName.value, lastName: fields.lastName.value, nickname: fields.nickname.value,
         mobile: fields.mobile.value, nationality: fields.nationality.value,
-        birthDate: fields.birthDate.value, contactAddress,
+        birthDate, contactAddress,
         gender: fields.gender.value, option: fields.option.value, documentType: fields.documentType.value,
         documentBase64: btoa(binary),
       }),
