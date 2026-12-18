@@ -2622,8 +2622,11 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   </section>
   <section class="card" id="owner-view-switcher" hidden>
     <label>มุมมองที่ต้องการตรวจ <select id="owner-view-select">
-      <option value="owner">เจ้าของ</option><option value="retail">หัวหน้าหน้าร้าน</option>
-      <option value="office">หัวหน้าออฟฟิศ</option><option value="staff">พนักงาน</option>
+      <option value="owner">เจ้าของ</option>
+      <option value="office">หัวหน้า ออฟฟิศ</option>
+      <option value="staff-office">พนักงาน ออฟฟิศ</option>
+      <option value="retail">หัวหน้า หน้าร้าน</option>
+      <option value="staff-retail">พนักงาน หน้าร้าน</option>
     </select></label>
     <p id="owner-view-hint" class="hint" hidden>ตัวอย่างหน้าตาและเมนูตามบทบาท หน้านี้ไม่โหลดข้อมูลพนักงานจริง</p>
   </section>
@@ -4626,9 +4629,25 @@ function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
     hint.hidden = preview.hidden = role === 'owner';
     menu.hidden = role !== 'owner';
     if (role === 'owner') return;
-    const manager = role !== 'staff';
-    const summary = role === 'office' ? 'หัวหน้าออฟฟิศ · ดูเฉพาะออฟฟิศ' : role === 'retail'
-      ? 'หัวหน้าหน้าร้าน · ดูเฉพาะพิคมีและคาโด้' : 'พนักงาน · ดูข้อมูลของตัวเอง';
+    const manager = role === 'office' || role === 'retail';
+    const office = role === 'office' || role === 'staff-office';
+    const summary = select.selectedOptions[0].textContent;
+    let checkedIn = false;
+    let onBreak = false;
+    let completedBreak = false;
+    let notice = '';
+    function clockAction(action) {
+      if (action === 'in') {
+        checkedIn = true;
+        completedBreak = false;
+        notice = 'ตัวอย่าง: เช็กอินสำเร็จ 🍊';
+      } else {
+        checkedIn = false;
+        onBreak = false;
+        notice = 'ตัวอย่าง: เช็กเอาต์สำเร็จ เดินทางกลับปลอดภัย 🌿';
+      }
+      showClock();
+    }
     function showClock() {
       const panel = card('ลงเวลาเข้า–ออก');
       const subtitle = document.createElement('p');
@@ -4637,13 +4656,35 @@ function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
       actions.className = 'actions clock-actions';
       const message = document.createElement('p');
       message.setAttribute('role','status');
-      actions.append(button(uiText('เช็กอิน'), () => { message.textContent = 'ตัวอย่าง: เช็กอินสำเร็จ 🍊'; }),
-        button(uiText('เช็กเอาต์'), () => { message.textContent = 'ตัวอย่าง: เช็กเอาต์สำเร็จ เดินทางกลับปลอดภัย 🌿'; }));
+      message.textContent = notice;
+      actions.append(button(uiText('เช็กอิน'), () => clockAction('in')),button(uiText('เช็กเอาต์'), () => clockAction('out')));
+      const location = document.createElement('p');
+      location.className = 'hint';
+      location.textContent = office ? 'เปิด GPS ภายในรัศมี 50 เมตรจากหมุดออฟฟิศ และถ่ายเซลฟี่ทั้งตอนเข้าและออก'
+        : manager ? 'ลงเวลาได้ตามจุดตรวจงาน ระบบแสดงสาขาหน้าร้านที่ใกล้ที่สุดเมื่อเปิดตำแหน่ง'
+        : 'เปิด GPS และถ่ายเซลฟี่ที่สาขาที่ได้รับมอบหมาย ทั้งตอนเข้าและออก';
+      let breakPanel;
+      if (office) {
+        breakPanel = card('เวลาพักออฟฟิศ');
+        const breakHint = document.createElement('p');
+        breakHint.className = 'hint';
+        breakHint.textContent = onBreak ? 'เวลาพัก 60 นาที · ตัวอย่าง'
+          : completedBreak ? 'บันทึกเวลากลับจากพักแล้ว' : 'พักได้ 1 ชั่วโมงหลังเช็กอิน';
+        const breakButton = button(onBreak ? 'กลับจากพัก' : 'เริ่มพัก', () => {
+          completedBreak = onBreak;
+          onBreak = !onBreak;
+          showClock();
+        });
+        breakButton.disabled = !checkedIn || completedBreak;
+        breakPanel.append(breakHint, breakButton);
+      }
       const personal = document.createElement('div');
       personal.className = 'actions';
       personal.append(button(uiText('ข้อมูลของฉัน'), () => window.open(onboardingOnly ? '/preview/staff-profile' : '/preview/profile','_blank','noopener')));
       if (manager) personal.append(button('HR Admin Center',showManagerMenu));
-      panel.append(subtitle,actions,message,personal);
+      panel.append(subtitle,location,actions,message);
+      if (breakPanel) panel.append(breakPanel);
+      panel.append(personal);
       preview.replaceChildren(panel);
     }
     function showManagerMenu() {
