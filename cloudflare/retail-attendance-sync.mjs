@@ -1,4 +1,5 @@
 const batchSize = 250;
+const maxBatches = 8;
 const tokenUrl = 'https://oauth2.googleapis.com/token';
 
 function base64url(value) {
@@ -45,34 +46,57 @@ export default {
   async scheduled(_event, env) {
     const db = env.HR_DB;
     const checkpoint = await db.prepare('SELECT next_row FROM retail_attendance_sync_state WHERE id=1').first();
-    const start = checkpoint.next_row;
+    let start = checkpoint.next_row;
     const token = await readToken(env);
-    const range = 'Store_Attendance!A'+start+':F'+(start+batchSize-1);
-    const url = 'https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(env.RETAIL_SHEET_ID)+
-      '/values/'+encodeURIComponent(range)+'?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER';
-    const response = await fetch(url,{headers:{Authorization:'Bearer '+token}});
-    if (!response.ok) throw new Error('Google Sheets read failed ('+response.status+')');
-    const {values=[]} = await response.json();
-    const rows = values.map(([id,when,date,employee,branch,action]) => {
-      if (typeof id !== 'string' || !/^ATT_[A-Za-z0-9_-]+$/.test(id) ||
-        typeof employee !== 'string' || !/^EMP\d+$/.test(employee) ||
-        typeof branch !== 'string' || !/^[PC] [A-Z0-9]+$/.test(branch) ||
-        !['CHECK_IN','CHECK_OUT'].includes(action)) throw new Error('Invalid row in retail attendance sheet');
-      return [id,dateValue(when),dateValue(date).slice(0,10),employee,branch,action];
-    });
-    const result = await db.batch([
-      db.prepare("INSERT INTO legacy_archive_Attendance_Log (att_id,datetime,date,employee_code,branch_id,check_type) "+
-        "SELECT json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),json_extract(j.value,'$[2]'),"+
-        "json_extract(j.value,'$[3]'),json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]') FROM json_each(?) j "+
-        "WHERE (SELECT next_row FROM retail_attendance_sync_state WHERE id=1)=? AND EXISTS "+
-        "(SELECT 1 FROM legacy_roster_preview r WHERE r.employee_code=json_extract(j.value,'$[3]')) "+
-        "AND EXISTS (SELECT 1 FROM registration_options o WHERE o.branch_id='TEST-'||json_extract(j.value,'$[4]') "+
-        "AND o.active=1 AND o.employer_code IN ('PIKMEE','CADO')) AND NOT EXISTS "+
-        "(SELECT 1 FROM legacy_archive_Attendance_Log a WHERE a.att_id=json_extract(j.value,'$[0]'))")
-        .bind(JSON.stringify(rows), start),
-      db.prepare("UPDATE retail_attendance_sync_state SET next_row=?,last_success_at=datetime('now') WHERE id=1 AND next_row=?")
-        .bind(start+rows.length,start),
-    ]);
-    console.log('Retail attendance sync', {read:rows.length,inserted:result[0].meta.changes});
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const processed = await syncPage(env, token, start);
+      if (processed < batchSize) return;
+      start += processed;
+    }
+    console.warn('Retail attendance sync reached its per-run limit', {nextRow:start});
   },
 };
+
+async function syncPage(env, token, start) {
+  const db = env.HR_DB;
+  const range = 'Store_Attendance!A'+start+':F'+(start+batchSize-1);
+  const url = 'https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(env.RETAIL_SHEET_ID)+
+    '/values/'+encodeURIComponent(range)+'?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER';
+  const response = await fetch(url,{headers:{Authorization:'Bearer '+token}});
+  if (!response.ok) throw new Error('Google Sheets read failed ('+response.status+')');
+  const {values=[]} = await response.json();
+  const rows = values.map(([id,when,date,employee,branch,action]) => {
+    if (typeof id !== 'string' || !/^ATT_[A-Za-z0-9_-]+$/.test(id) ||
+      typeof employee !== 'string' || !/^EMP\d+$/.test(employee) ||
+      typeof branch !== 'string' || !/^[PC] [A-Z0-9]+$/.test(branch) ||
+      !['CHECK_IN','CHECK_OUT'].includes(action)) throw new Error('Invalid row in retail attendance sheet');
+    return [id,dateValue(when),dateValue(date).slice(0,10),employee,branch,action];
+  });
+  const advance = db.prepare("UPDATE retail_attendance_sync_state SET next_row=?,last_success_at=datetime('now') WHERE id=1 AND next_row=?")
+    .bind(start+rows.length,start);
+  if (!rows.length) {
+    await advance.run();
+    return 0;
+  }
+  const unmapped = await db.prepare(`SELECT j.key AS offset FROM json_each(?) j
+    WHERE NOT EXISTS (SELECT 1 FROM legacy_archive_Attendance_Log INDEXED BY hr_legacy_attendance_att_id
+      WHERE att_id=json_extract(j.value,'$[0]'))
+    AND (NOT EXISTS (SELECT 1 FROM legacy_roster_preview WHERE employee_code=json_extract(j.value,'$[3]'))
+      OR NOT EXISTS (SELECT 1 FROM registration_options WHERE branch_id='TEST-'||json_extract(j.value,'$[4]')
+        AND active=1 AND employer_code IN ('PIKMEE','CADO')))
+    LIMIT 1`).bind(JSON.stringify(rows)).first();
+  if (unmapped) throw new Error('Unmapped retail attendance sheet row ' + (start + Number(unmapped.offset)));
+  const insert = db.prepare("INSERT INTO legacy_archive_Attendance_Log (att_id,datetime,date,employee_code,branch_id,check_type) "+
+      "SELECT json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),json_extract(j.value,'$[2]'),"+
+      "json_extract(j.value,'$[3]'),json_extract(j.value,'$[4]'),json_extract(j.value,'$[5]') FROM json_each(?) j "+
+      "WHERE (SELECT next_row FROM retail_attendance_sync_state WHERE id=1)=? AND EXISTS "+
+      "(SELECT 1 FROM legacy_roster_preview r WHERE r.employee_code=json_extract(j.value,'$[3]')) "+
+      "AND EXISTS (SELECT 1 FROM registration_options o WHERE o.branch_id='TEST-'||json_extract(j.value,'$[4]') "+
+      "AND o.active=1 AND o.employer_code IN ('PIKMEE','CADO')) AND NOT EXISTS "+
+      "(SELECT 1 FROM legacy_archive_Attendance_Log a INDEXED BY hr_legacy_attendance_att_id "+
+      "WHERE a.att_id=json_extract(j.value,'$[0]'))").bind(JSON.stringify(rows), start);
+  const [result, checkpointUpdate] = await db.batch([insert, advance]);
+  console.log('Retail attendance sync', {read:rows.length,inserted:result.meta.changes,
+    batchRowsRead:(result.meta.rows_read ?? 0) + (checkpointUpdate.meta.rows_read ?? 0)});
+  return checkpointUpdate.meta.changes ? rows.length : 0;
+}

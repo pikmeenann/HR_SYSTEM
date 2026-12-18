@@ -1219,14 +1219,28 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
   }
   const db = env.HR_DB;
   const tables = await attendanceReportingTables(db);
+  const historyCorrections = tables.ready
+    ? `WITH corrections AS MATERIALIZED (
+        SELECT work_date, action FROM attendance_adjustment_events WHERE source='legacy' AND employee_code=?
+      )`
+    : '';
+  const originalEvent = tables.ready
+    ? `AND NOT EXISTS (SELECT 1 FROM corrections r
+        WHERE r.work_date=substr(a.date,1,10) AND r.action=a.check_type)`
+    : '';
+  const correctedCount = tables.ready
+    ? `+ (SELECT count(*) FROM corrections r WHERE r.work_date BETWEEN substr(p.start_date,1,10) AND substr(p.end_date,1,10))`
+    : '';
   const { results: periods } = await db.prepare(
+    historyCorrections +
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-      (SELECT count(*) FROM ${tables.legacy} a WHERE a.employee_code = ?
-       AND a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS events
+      (SELECT count(*) FROM legacy_archive_Attendance_Log a WHERE a.employee_code=?
+       AND a.date>=substr(p.start_date,1,10) AND a.date<date(substr(p.end_date,1,10), '+1 day')
+       ${originalEvent}) ${correctedCount} AS events
      FROM legacy_archive_Payroll_Period p
      WHERE date(substr(p.start_date,1,10)) IS NOT NULL AND date(substr(p.end_date,1,10)) IS NOT NULL
      ORDER BY p.end_date DESC`
-  ).bind(code).all();
+  ).bind(...(tables.ready ? [code, code] : [code])).all();
   const period = selected === null ? periods.find(item => item.events > 0) ?? periods[0] :
     periods.find(item => item.month === selected);
   if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
@@ -1571,14 +1585,25 @@ const teamAttendanceRows = tables => `WITH RECURSIVE
     JOIN employees e ON e.employee_code = r.employee_code WHERE r.status = 'APPROVED'
   ) `;
 
-async function legacyTeamCalendar(db, selected) {
-  const tables = await attendanceReportingTables(db);
-  const { results: periods } = await db.prepare(
+async function legacyPayrollPeriods(db, adjustmentsReady) {
+  // An approved adjustment supplies a replacement on the same work date, or adds a missing event.
+  const correctedPeriod = adjustmentsReady
+    ? `OR EXISTS (SELECT 1 FROM attendance_adjustments r WHERE r.source='legacy' AND r.decision='APPROVED'
+        AND r.work_date BETWEEN substr(p.start_date,1,10) AND substr(p.end_date,1,10))`
+    : '';
+  const { results } = await db.prepare(
     `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-       EXISTS (SELECT 1 FROM ${tables.legacy} a
-         WHERE a.date >= substr(p.start_date,1,10) AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
+       (EXISTS (SELECT 1 FROM legacy_archive_Attendance_Log a
+         WHERE a.date>=substr(p.start_date,1,10) AND a.date<date(substr(p.end_date,1,10), '+1 day'))
+        ${correctedPeriod}) AS hasEvents
      FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
   ).all();
+  return results;
+}
+
+async function legacyTeamCalendar(db, selected) {
+  const tables = await attendanceReportingTables(db);
+  const periods = await legacyPayrollPeriods(db, tables.ready);
   const period = selected === null ? periods.find(item => item.hasEvents) ?? periods[0] :
     periods.find(item => item.month === selected);
   if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
@@ -1650,12 +1675,12 @@ async function teamAttendance(request, env, reviewer, subject) {
        FROM ${tables.legacy} a
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
-       WHERE a.date >= ? AND a.date < date(?, '+1 day') AND (? = '' OR a.employee_code = ?)
+       WHERE a.date >= ? AND a.date < date(?, '+1 day') ${employee ? 'AND a.employee_code = ?' : ''}
        AND ? IN ('all', ${branchPayroll('e.home_branch_id')}) AND ? IN ('all', ${branchPayroll('a.branch_id')})
        ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
        ${brand ? 'AND e.home_branch_id ' + brand.legacy : ''}
        ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.datetime, a._source_row`
-    ).bind(workDate, workDate, employee, employee, managementScope(reviewer), managementScope(reviewer)).all();
+    ).bind(workDate, workDate, ...(employee ? [employee] : []), managementScope(reviewer), managementScope(reviewer)).all();
     return response({ workDate, events: results.map(row => ({ ...row, photoUrl: reviewer.role === 'OWNER' && isLegacyPhotoUrl(row.photoUrl) ? row.photoUrl : null })) });
   }
   const events = await readTeamAttendance(env.HR_DB, reviewer, workDate, workDate, group);
@@ -1735,12 +1760,7 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   let period;
   let periods = [];
   if (legacy) {
-    ({ results: periods } = await db.prepare(
-      `SELECT p.payroll_period AS month, substr(p.start_date,1,10) AS startDate, substr(p.end_date,1,10) AS endDate,
-         EXISTS (SELECT 1 FROM ${tables.legacy} a WHERE a.date >= substr(p.start_date,1,10)
-           AND a.date < date(substr(p.end_date,1,10), '+1 day')) AS hasEvents
-       FROM legacy_archive_Payroll_Period p ORDER BY p.end_date DESC`
-    ).all());
+    periods = await legacyPayrollPeriods(db, tables.ready);
     period = month ? periods.find(item => item.month === month) : periods.find(item => item.hasEvents) ?? periods[0];
     if (!period) return response({ error: 'legacy_period_unavailable' }, 404);
     if (brand.payroll === 'office') period = {...period, ...payrollWindow('office',period.month + '-01')};
@@ -1750,18 +1770,17 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   }
   const { startDate, endDate } = period;
   let daily = [];
-  if (legacy) {
+  if (legacy && people.length) {
+    const employeeFilter = employee ? 'a.employee_code=?' : 'a.employee_code IN (SELECT value FROM json_each(?))';
     ({ results: daily } = await db.prepare(
       `SELECT a.employee_code, substr(a.date,1,10) AS work_date,
         min(CASE WHEN a.check_type='CHECK_IN' THEN a.datetime END) AS checkIn,
         max(CASE WHEN a.check_type='CHECK_OUT' THEN a.datetime END) AS checkOut
-       FROM ${tables.legacy} a JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
-       WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
-         AND (? = '' OR a.employee_code = ?) AND a.date >= ? AND a.date < date(?, '+1 day')
-       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
+       FROM ${tables.legacy} a
+       WHERE ${employeeFilter} AND a.date >= ? AND a.date < date(?, '+1 day')
        GROUP BY a.employee_code, substr(a.date,1,10)`
-    ).bind(branch, branch, employee, employee, startDate, endDate).all());
-  } else {
+    ).bind(employee || JSON.stringify(people.map(person => person.employee_code)), startDate, endDate).all());
+  } else if (!legacy) {
     const selectedCodes = new Set(people.filter(person => !employee || person.employee_code === employee).map(person => person.employee_code));
     const dailyMap = new Map();
     for (const row of await readTeamAttendance(db, reviewer, startDate, endDate, brand.payroll)) {
@@ -1876,8 +1895,9 @@ async function teamAttendanceExport(request, env, reviewer, subject) {
     const tables = await attendanceReportingTables(db);
     const logs = tables.ready ? `(SELECT _source_row, employee_code, branch_id, date, datetime, check_type,
       0 AS approved_correction FROM legacy_archive_Attendance_Log
-      UNION ALL SELECT _source_row, employee_code, branch_id, date, datetime, check_type, approved_correction
-      FROM effective_legacy_attendance WHERE approved_correction=1)` :
+      UNION ALL SELECT sequence, employee_code, branch_id, work_date,
+        strftime('%Y-%m-%dT%H:%M:%S', recorded_at, '+7 hours'), action, 1
+      FROM attendance_adjustment_events WHERE source='legacy')` :
       '(SELECT *, 0 AS approved_correction FROM legacy_archive_Attendance_Log)';
     const { results } = await db.prepare(
       `SELECT a.employee_code, e.first_name, e.last_name, e.nickname, a.branch_id,
@@ -1888,10 +1908,9 @@ async function teamAttendanceExport(request, env, reviewer, subject) {
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=a.branch_id
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date>=? AND a.date<date(?, '+1 day')
-       AND CASE WHEN a.branch_id IN ('HQ','OFFICE') THEN 'office'
-         WHEN a.branch_id GLOB 'P *' OR a.branch_id GLOB 'C *' THEN 'retail' END=?
+       AND ${group === 'office' ? "a.branch_id IN ('HQ','OFFICE')" : "(a.branch_id GLOB 'P *' OR a.branch_id GLOB 'C *')"}
        ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.date, a.datetime, a._source_row`
-    ).bind(startDate, endDate, group).all();
+    ).bind(startDate, endDate).all();
     events = results;
   } else {
     events = await readTeamAttendance(db, reviewer, startDate, endDate, group, true);
