@@ -116,7 +116,7 @@ async function readMyEmployee(request, env, operation) {
     return reviewApplications(request, env, employee, operation);
   }
   if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub, isScopedManager(env, employee));
-  if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee, staffOnboardingOnly(env));
+  if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee, staffOnboardingOnly(env), isScopedManager(env, employee));
   if (operation === 'review-list' || operation === 'review-checkout') {
     return reviewCheckout(request, env, employee, operation === 'review-list');
   }
@@ -1956,8 +1956,9 @@ async function reviewApplications(request, env, reviewer, operation) {
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
-async function requestCheckout(request, db, employee, onboardingOnly) {
-  if (employee.role !== 'STAFF' || !employee.employee_code.startsWith('TEST-')) {
+async function requestCheckout(request, db, employee, onboardingOnly, scopedManager) {
+  const officeManager = scopedManager && employee.payroll_group === 'office';
+  if ((employee.role !== 'STAFF' && !officeManager) || !employee.employee_code.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
   }
   const input = await request.json().catch(() => null);
@@ -1976,7 +1977,7 @@ async function requestCheckout(request, db, employee, onboardingOnly) {
   if (latest?.action !== 'CHECK_IN' || end <= Date.parse(latest.recorded_at)) {
     return response({ error: 'shift_not_open_or_time_invalid' }, 409);
   }
-  if (onboardingOnly && Date.now() - Date.parse(latest.recorded_at) < 11 * 3600000) {
+  if ((onboardingOnly || officeManager) && Date.now() - Date.parse(latest.recorded_at) < 11 * 3600000) {
     return response({error:'shift_not_open_or_time_invalid'},409);
   }
   const checkedOut = new Date(end).toISOString();
@@ -5410,7 +5411,7 @@ function setOpenCheckIn(value) {
   openCheckIn = value;
   manual.hidden = managerClock || staffRegistrationPhase || !value;
   reminder.hidden = true;
-  if (managerClock || (staffRegistrationPhase && !officeClock) || !openCheckIn || !serverClock) return;
+  if (((managerClock || staffRegistrationPhase) && !officeClock) || !openCheckIn || !serverClock) return;
   const elapsed = serverClock.now + (performance.now() - serverClock.started) - Date.parse(openCheckIn);
   if (!Number.isFinite(elapsed)) return;
   const remaining = 11 * 3600000 - elapsed;
