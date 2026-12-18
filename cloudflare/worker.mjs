@@ -85,7 +85,7 @@ async function readMyEmployee(request, env, operation) {
   }
   if (!employee) return response({ error: 'employee_access_required' }, 403);
   if (staffOnboardingOnly(env) && deferredStaffOperations.has(operation) &&
-    !(operation === 'checkout-request' && employee.payroll_group === 'office') && (employee.role === 'STAFF' || (employee.role === 'MANAGER' && ['my-schedule','attendance-history','leave-list','leave-submit','leave-cancel'].includes(operation)))) {
+    operation !== 'checkout-request' && (employee.role === 'STAFF' || (employee.role === 'MANAGER' && ['my-schedule','attendance-history','leave-list','leave-submit','leave-cancel'].includes(operation)))) {
     return response({error:'employee_feature_not_available'},403);
   }
   if (operation === 'legacy-roster-preview') {
@@ -122,7 +122,7 @@ async function readMyEmployee(request, env, operation) {
   }
   if (env.HR_ENVIRONMENT === 'staging' && employee.employee_code.startsWith('TEST-')) {
     const latest = await env.HR_DB.prepare(
-      'SELECT action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
+      'SELECT action, recorded_at, work_date FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
     ).bind(employee.employee_code).first();
     const openCheckIn = latest?.action === 'CHECK_IN' ? latest.recorded_at : null;
     const serverNow = Date.now();
@@ -137,7 +137,8 @@ async function readMyEmployee(request, env, operation) {
         officeSchedule = { kind: 'calendar_unavailable' };
       }
     }
-    return response({ employee, openCheckIn, latestAttendance: latest ?? null, officeSchedule, serverNow,
+    const missed = await missedCheckout(env.HR_DB, employee, workDate);
+    return response({ employee, openCheckIn, missed, latestAttendance: latest ?? null, officeSchedule, serverNow,
       canManageStaff: canManageTestStaff(env, employee), canPreviewRoster: await canReadLegacyTeam(env, employee, identity.sub) });
   }
   return response({ employee });
@@ -1956,6 +1957,17 @@ async function reviewApplications(request, env, reviewer, operation) {
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
 
+const unmatchedCheckin = `NOT EXISTS (SELECT 1 FROM attendance_events o WHERE o.employee_code=i.employee_code
+  AND o.work_date=i.work_date AND o.action='CHECK_OUT')`;
+
+async function missedCheckout(db, employee, today) {
+  if (employee.role !== 'STAFF' && !(employee.role === 'MANAGER' && employee.payroll_group === 'office')) return null;
+  return await db.prepare(`SELECT i.event_id,i.work_date FROM attendance_events i
+    WHERE i.employee_code=? AND i.action='CHECK_IN' AND i.work_date<? AND ${unmatchedCheckin}
+    AND NOT EXISTS (SELECT 1 FROM checkout_requests r WHERE r.check_in_id=i.event_id)
+    ORDER BY i.work_date,i.recorded_at DESC LIMIT 1`).bind(employee.employee_code,today).first();
+}
+
 async function requestCheckout(request, db, employee, onboardingOnly, scopedManager) {
   const officeManager = scopedManager && employee.payroll_group === 'office';
   if ((employee.role !== 'STAFF' && !officeManager) || !employee.employee_code.startsWith('TEST-')) {
@@ -1971,22 +1983,27 @@ async function requestCheckout(request, db, employee, onboardingOnly, scopedMana
   if (!Number.isFinite(end) || new Date(end + 7 * 3600000).toISOString().slice(0, 16) !== time || end > Date.now()) {
     return response({ error: 'invalid_checkout_request' }, 400);
   }
-  const latest = await db.prepare(
-    'SELECT event_id, action, recorded_at FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
-  ).bind(employee.employee_code).first();
-  if (latest?.action !== 'CHECK_IN' || end <= Date.parse(latest.recorded_at)) {
-    return response({ error: 'shift_not_open_or_time_invalid' }, 409);
+  if (input.checkInId != null && (typeof input.checkInId !== 'string' || input.checkInId.length > 100)) {
+    return response({error:'invalid_checkout_request'},400);
   }
-  if ((onboardingOnly || officeManager) && Date.now() - Date.parse(latest.recorded_at) < 11 * 3600000) {
+  const latest = await db.prepare(`SELECT i.event_id,i.action,i.recorded_at,i.work_date FROM attendance_events i
+    WHERE i.employee_code=? AND (? IS NULL OR i.event_id=?) ORDER BY i.recorded_at DESC,i.rowid DESC LIMIT 1`)
+    .bind(employee.employee_code,input.checkInId ?? null,input.checkInId ?? null).first();
+  if (latest?.action !== 'CHECK_IN' || end <= Date.parse(latest.recorded_at)) {
+    return response({error:'shift_not_open_or_time_invalid'},409);
+  }
+  if ((onboardingOnly || officeManager) && latest.work_date >= bangkokWorkDate(new Date()) &&
+    Date.now() - Date.parse(latest.recorded_at) < 11 * 3600000) {
     return response({error:'shift_not_open_or_time_invalid'},409);
   }
   const checkedOut = new Date(end).toISOString();
-  await db.prepare(
-    "INSERT INTO checkout_requests (check_in_id, employee_code, requested_checkout_at, reason, requested_at) SELECT ?, ?, ?, ?, ? " +
-    "WHERE ? = (SELECT event_id FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1) " +
-    "ON CONFLICT (check_in_id) DO NOTHING"
-  ).bind(latest.event_id, employee.employee_code, checkedOut, reason, new Date().toISOString(),
-    latest.event_id, employee.employee_code).run();
+  await db.prepare(`INSERT INTO checkout_requests (check_in_id, employee_code, requested_checkout_at, reason, requested_at)
+    SELECT i.event_id,i.employee_code,?,?,? FROM attendance_events i
+    WHERE i.event_id=? AND i.employee_code=? AND ${unmatchedCheckin}
+    AND NOT EXISTS (SELECT 1 FROM attendance_events n WHERE n.employee_code=i.employee_code
+      AND n.action='CHECK_IN' AND n.recorded_at>i.recorded_at AND n.recorded_at<=?)
+    ON CONFLICT (check_in_id) DO NOTHING`)
+    .bind(checkedOut,reason,new Date().toISOString(),latest.event_id,employee.employee_code,checkedOut).run();
   const saved = await db.prepare('SELECT decision FROM checkout_requests WHERE check_in_id = ?')
     .bind(latest.event_id).first();
   return saved ? response({ decision: saved.decision }) : response({ error: 'shift_not_open_or_time_invalid' }, 409);
@@ -2015,8 +2032,8 @@ async function reviewCheckout(request, env, viewer, list) {
   const result = await db.prepare(
     "UPDATE checkout_requests SET decision = ?, reviewed_by = ?, reviewed_at = ? WHERE check_in_id = ? AND decision = 'PENDING' " +
     "AND EXISTS (SELECT 1 FROM employees e WHERE e.employee_code = checkout_requests.employee_code AND (?='all' OR (e.payroll_group=? AND e.role='STAFF'))) " +
-    "AND (? = 'REJECTED' OR check_in_id = (SELECT event_id FROM attendance_events WHERE employee_code = checkout_requests.employee_code " +
-    "ORDER BY recorded_at DESC, rowid DESC LIMIT 1))"
+    "AND (?='REJECTED' OR EXISTS (SELECT 1 FROM attendance_events i WHERE i.event_id=checkout_requests.check_in_id AND " +
+    unmatchedCheckin + "))"
   ).bind(data.decision, viewer.employee_code, new Date().toISOString(), data.id, managementScope(viewer), viewer.payroll_group, data.decision).run();
   return result.meta.changes === 1 ? response({ decision: data.decision }) : response({ error: 'review_conflict' }, 409);
 }
@@ -2188,9 +2205,9 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   const confirmAttendance = async (event, nearestName) => {
     const result = await attendanceConfirmation(db, employee.employee_code, subject,
       {event_id:event.event_id, action:event.action, work_date:event.work_date, recorded_at:event.recorded_at});
-    if (!manager) return result;
     const payload = await result.json();
-    return response({...payload, closestBranch:nearestName ?? null});
+    const missed = event.action === 'CHECK_IN' ? await missedCheckout(db,employee,event.work_date) : null;
+    return response({...payload, ...(manager ? {closestBranch:nearestName ?? null} : {}), missed});
   };
   if (previous) {
     if (previous.action !== action) return response({ error:'attendance_conflict' }, 409);
@@ -2233,7 +2250,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
     }
     if (distanceMeters(latitude, longitude, branch) > branch.radius_m) return response({ error:'outside_branch' }, 422);
   }
-  if (action === 'CHECK_IN' && latest?.action === 'CHECK_IN') {
+  if (action === 'CHECK_IN' && latest?.action === 'CHECK_IN' && (latest.work_date===today || (manager && employee.payroll_group!=='office'))) {
     return response({ error: 'attendance_conflict', event: latest }, 409);
   }
   const workDate = action === 'CHECK_OUT' && latest?.action === 'CHECK_IN' ? latest.work_date : today;
@@ -2538,8 +2555,11 @@ function liffPage(env, previewPage = null, previewBranches = []) {
       <button class="checkout" id="still-working" type="button">ยังทำงานอยู่</button>
       <p class="hint">ถ้าออกจากสาขาแล้ว ให้แจ้งหัวหน้าพร้อมเวลาออกจริง</p>
     </div>
+    <dialog id="missed-checkout-dialog" aria-label="ลืมเช็กเอาต์"></dialog>
     <form id="manual-checkout">
       <h3>ลืมเช็กเอาต์</h3>
+      <p id="missed-checkout-date" class="hint"></p>
+      <p id="manual-checkout-status" role="status"></p>
       <label>วันและเวลาออกจริง (เวลาไทย) <input type="datetime-local" name="time" required><output></output></label>
       <label>เหตุผล <input name="reason" maxlength="500" required></label>
       <button type="submit">ส่งให้หัวหน้าตรวจ</button>
@@ -5246,22 +5266,43 @@ async function loadStaffDirectory() {
   }
 }
 loadStaff.addEventListener('click', loadStaffDirectory);
+let missedCheckIn = null;
+const missedDialog = document.getElementById('missed-checkout-dialog');
+const manualHome = manual.parentElement;
+missedDialog.addEventListener('cancel',event => event.preventDefault());
+function showMissedCheckout(value, focus = false) {
+  missedCheckIn = value;
+  document.getElementById('missed-checkout-date').textContent = value ? 'ระบุเวลาออกจริงของกะวันที่ ' + formatThaiDate(value.work_date) : '';
+  if (value) {
+    manual.hidden = false;
+    if (focus && !missedDialog.open) { missedDialog.append(manual); missedDialog.showModal(); }
+  } else if (missedDialog.open) {
+    missedDialog.close();
+    manualHome.insertBefore(manual,missedDialog);
+  }
+}
 manual.hidden = true;
 manual.addEventListener('submit', async event => {
   event.preventDefault();
   const submit = manual.querySelector('button');
+  const feedback = document.getElementById('manual-checkout-status');
+  feedback.textContent = '';
   submit.disabled = true;
   try {
     const result = await fetch('/api/staging/checkout-request', {
       method: 'POST', headers: requestHeaders(),
-      body: JSON.stringify({checkoutTime: manual.elements.time.value, reason: manual.elements.reason.value}),
+      body: JSON.stringify({checkInId:missedCheckIn?.event_id,checkoutTime:manual.elements.time.value,reason:manual.elements.reason.value}),
     });
     const data = await result.json();
     const outcomes = {PENDING:'ส่งแล้ว รอหัวหน้าตรวจ', APPROVED:'คำขอนี้อนุมัติแล้ว', REJECTED:'คำขอนี้ถูกปฏิเสธ'};
-    status.textContent = result.ok ? outcomes[data.decision] : 'ส่งคำขอไม่ได้ ตรวจเวลาออกและเหตุผลอีกครั้ง';
-    if (result.ok) manual.reset();
+    feedback.textContent = result.ok ? outcomes[data.decision] : 'ส่งคำขอไม่ได้ ตรวจเวลาออกและเหตุผลอีกครั้ง';
+    if (result.ok) {
+      manual.reset();
+      if (missedCheckIn) { showMissedCheckout(null); manual.hidden = true; }
+      document.getElementById('clock-status').textContent = outcomes[data.decision];
+    }
   } catch {
-    status.textContent = 'ส่งคำขอไม่สำเร็จ กรุณาลองอีกครั้ง';
+    feedback.textContent = 'ส่งคำขอไม่สำเร็จ กรุณาลองอีกครั้ง';
   } finally {
     submit.disabled = false;
   }
@@ -5409,7 +5450,7 @@ let serverClock;
 function setOpenCheckIn(value) {
   clearTimeout(reminderTimer);
   openCheckIn = value;
-  manual.hidden = managerClock || staffRegistrationPhase || !value;
+  manual.hidden = !missedCheckIn && (managerClock || staffRegistrationPhase || !value);
   reminder.hidden = true;
   if (((managerClock || staffRegistrationPhase) && !officeClock) || !openCheckIn || !serverClock) return;
   const elapsed = serverClock.now + (performance.now() - serverClock.started) - Date.parse(openCheckIn);
@@ -5618,7 +5659,10 @@ attendance.addEventListener('click', async event => {
         latestAttendance.textContent = 'ล่าสุด ' + (action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์') + ' ' + formatThaiTime(data.event.recorded_at);
       }
       const time = formatThaiTime(data.event.recorded_at);
-      if (result.ok) setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
+      if (result.ok) {
+        setOpenCheckIn(action === 'CHECK_IN' ? data.event.recorded_at : null);
+        if (action === 'CHECK_IN') showMissedCheckout(data.missed, true);
+      }
       const label = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
       status.textContent = result.ok ? label + 'สำเร็จ ' + time +
         (mobileManagerClock ? (data.closestBranch ? ' · ใกล้ ' + data.closestBranch : ' · ไม่ระบุตำแหน่งสาขา') : '') :
@@ -5701,7 +5745,7 @@ async function checkAccount(startLogin = false) {
     if (!token) throw new Error('LINE ID token missing');
     const result = await fetch('/api/me', { headers: { Authorization: 'Bearer ' + token } });
     if (result.ok) {
-      const { employee, openCheckIn, latestAttendance, officeSchedule, canManageStaff, canPreviewRoster, serverNow } = await result.json();
+      const { employee, openCheckIn, missed, latestAttendance, officeSchedule, canManageStaff, canPreviewRoster, serverNow } = await result.json();
       serverClock = Number.isFinite(serverNow) ? { now: serverNow, started: performance.now() } : null;
       const isOwner = employee.role === 'OWNER';
       languageSelect.hidden = true;
@@ -5724,6 +5768,7 @@ async function checkAccount(startLogin = false) {
       if (!isOwner) greetEmployee(employee);
       if (!attendance.hidden) {
         setOpenCheckIn(openCheckIn);
+        showMissedCheckout(missed, Boolean(openCheckIn && missed && latestAttendance?.work_date > missed.work_date));
         renderWorkday(officeSchedule, latestAttendance);
       }
       renderHrMenu(employee, canManageStaff, canPreviewRoster);

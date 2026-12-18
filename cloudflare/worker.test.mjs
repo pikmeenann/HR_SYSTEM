@@ -803,6 +803,32 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('team-attendance-people?brand=pikmee','applicant-token')).status,403);
   const promotedQueue = await (await api('leave-review','applicant-token')).json();
   assert.ok(promotedQueue.requests.every(row => row.branch_name === 'Test'));
+  db.exec(readFileSync(new URL('./migrations/0021_approve_older_checkout_requests.sql',import.meta.url),'utf8'));
+  db.prepare('DELETE FROM attendance_events WHERE employee_code=?').run(lead.employee_code);
+  db.prepare(`INSERT INTO attendance_events (event_id,employee_code,idempotency_key,action,work_date,recorded_at,branch_id)
+    VALUES ('old-office-in',?,'old-office-in','CHECK_IN','2026-12-09','2026-12-09T01:00:00.000Z','TEST-OFFICE')`)
+    .run(lead.employee_code);
+  t.mock.timers.setTime(Date.parse('2026-12-10T01:00:00Z'));
+  const nextCheckIn = await onboarding('attendance','office-lead-token',{
+    action:'CHECK_IN',key:'00000000-0000-0000-0000-000000000890',latitude:14.084,longitude:100.629515,
+    accuracy:10,selfie:'/9j/2Q==',
+  });
+  assert.equal(nextCheckIn.status,200);
+  assert.equal((await nextCheckIn.json()).missed.event_id,'old-office-in');
+  const overlap = await onboarding('checkout-request','office-lead-token',{
+    checkInId:'old-office-in', checkoutTime:'2026-12-10T08:00', reason:'Forgot to clock out',
+  });
+  assert.equal(overlap.status,409);
+  const historical = await onboarding('checkout-request','office-lead-token',{
+    checkInId:'old-office-in', checkoutTime:'2026-12-09T18:00', reason:'Forgot to clock out',
+  });
+  assert.deepEqual(await historical.json(),{decision:'PENDING'});
+  const oldApproval = {id:'old-office-in',decision:'APPROVED'};
+  assert.equal((await api('checkout-review','office-lead-token',oldApproval)).status,409);
+  assert.equal((await api('checkout-review','owner-token',oldApproval)).status,200);
+  assert.equal(db.prepare("SELECT work_date FROM attendance_events WHERE event_id='REQUEST-old-office-in'").get().work_date,'2026-12-09');
+  assert.equal(db.prepare("SELECT action FROM attendance_events WHERE employee_code=? ORDER BY recorded_at DESC LIMIT 1")
+    .get(lead.employee_code).action,'CHECK_IN');
 
 
 });
