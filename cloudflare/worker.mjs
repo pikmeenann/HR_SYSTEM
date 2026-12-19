@@ -70,7 +70,7 @@ async function readMyEmployee(request, env, operation) {
     if (applied.meta.changes !== 1) return response({ error: 'invalid_or_used_invite' }, 409);
   }
 
-  if (env.HR_ENVIRONMENT === 'staging') await applyDueStaffTransfers(env.HR_DB);
+  const staffChangesReady = env.HR_ENVIRONMENT === 'staging' && await applyDueStaffTransfers(env.HR_DB);
   const employee = await env.HR_DB.prepare(
     'SELECT employee_code, payroll_group, role, home_branch_id FROM employees WHERE line_user_id = ? AND active = 1'
   ).bind(identity.sub).first();
@@ -116,7 +116,8 @@ async function readMyEmployee(request, env, operation) {
     return reviewApplications(request, env, employee, operation);
   }
   if (operation === 'office-break') return officeBreak(request, env, employee);
-  if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub, isScopedManager(env, employee));
+  if (operation === 'attendance') return recordTestAttendance(request, env.HR_DB, employee, identity.sub,
+    isScopedManager(env, employee), staffChangesReady);
   if (operation === 'checkout-request') return requestCheckout(request, env.HR_DB, employee, staffOnboardingOnly(env), isScopedManager(env, employee));
   if (operation === 'review-list' || operation === 'review-checkout') {
     return reviewCheckout(request, env, employee, operation === 'review-list');
@@ -1273,7 +1274,7 @@ const staffResignationReasons = ['ลาออกด้วยเหตุผล�
   'สุขภาพ', 'สิ้นสุดสัญญา', 'อื่น ๆ'];
 
 async function applyDueStaffTransfers(db) {
-  if (!await staffChangesAvailable(db)) return;
+  if (!await staffChangesAvailable(db)) return false;
   await db.prepare(`WITH due AS (
     SELECT account_code,branch_id,row_number() OVER(PARTITION BY account_code ORDER BY start_date DESC,rowid DESC) AS priority
     FROM staff_changes WHERE kind='permanent' AND account_code IS NOT NULL AND start_date<=?
@@ -1282,6 +1283,7 @@ async function applyDueStaffTransfers(db) {
   FROM due WHERE due.priority=1 AND e.employee_code=due.account_code AND e.role='STAFF'
     AND e.active=1 AND (e.home_branch_id<>due.branch_id OR e.payroll_group<>CASE WHEN due.branch_id='TEST-OFFICE' THEN 'office' ELSE 'retail' END)`)
     .bind(bangkokWorkDate(new Date())).run();
+  return true;
 }
 
 async function staffChangesAvailable(db) {
@@ -2233,7 +2235,7 @@ async function closestRetailBranch(db, latitude, longitude) {
   return nearest;
 }
 
-async function recordTestAttendance(request, db, employee, subject, manager) {
+async function recordTestAttendance(request, db, employee, subject, manager, staffChangesReady) {
   if ((!manager && employee.role !== 'STAFF') || !employee.employee_code.startsWith('TEST-') ||
       !employee.home_branch_id.startsWith('TEST-')) {
     return response({ error: 'test_employee_required' }, 403);
@@ -2298,7 +2300,7 @@ async function recordTestAttendance(request, db, employee, subject, manager) {
   const latest = await db.prepare(
     'SELECT event_id, action, work_date, recorded_at, branch_id FROM attendance_events WHERE employee_code = ? ORDER BY recorded_at DESC, rowid DESC LIMIT 1'
   ).bind(employee.employee_code).first();
-  const temporary = !manager && await staffChangesAvailable(db) ? await db.prepare(`SELECT t.branch_id FROM staff_changes t
+  const temporary = !manager && staffChangesReady ? await db.prepare(`SELECT t.branch_id FROM staff_changes t
     WHERE t.account_code=? AND t.kind='temporary' AND t.start_date<=? AND t.end_date>=?
       AND NOT EXISTS (SELECT 1 FROM staff_changes p WHERE p.account_code=t.account_code
         AND p.kind='permanent' AND p.start_date<=? AND p.rowid>t.rowid)
