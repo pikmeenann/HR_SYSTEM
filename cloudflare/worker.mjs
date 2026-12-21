@@ -3296,6 +3296,38 @@ registration.addEventListener('invalid', event => {
 registration.addEventListener('input', () => {
   document.getElementById('registration-preview-result').textContent = '';
 });
+async function prepareRegistrationDocument(file) {
+  const heif = /heic|heif/i.test(file.type) || /[.](heic|heif)$/i.test(file.name);
+  if (file.size <= 750000 && !heif) return file;
+  if (file.size > 24000000 || !(heif || file.type.startsWith('image/') || /[.](jpe?g|png)$/i.test(file.name))) {
+    throw new Error('registration_document_size');
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => reject(new Error('registration_document_size'));
+      image.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    const longSide = Math.max(image.naturalWidth, image.naturalHeight);
+    for (const [maxSide, quality] of [[2200, 0.9], [1800, 0.84], [1500, 0.76]]) {
+      const scale = Math.min(1, maxSide / longSide);
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      context.fillStyle = '#fff';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const jpeg = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality));
+      if (jpeg?.type === 'image/jpeg' && jpeg.size <= 750000) return jpeg;
+    }
+    throw new Error('registration_document_size');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 registration.addEventListener('submit', async event => {
   event.preventDefault();
   const fields = registration.elements;
@@ -3320,7 +3352,7 @@ registration.addEventListener('submit', async event => {
   }
   const feedback = document.getElementById('registration-preview-result');
   const file = fields.document.files[0];
-  if (!file || file.size > 750000) {
+  if (!file) {
     feedback.textContent = copy.fileHint;
     fields.document.focus();
     return;
@@ -3329,7 +3361,8 @@ registration.addEventListener('submit', async event => {
   submit.disabled = true;
   feedback.textContent = ({th:'กำลังส่งใบสมัคร…',en:'Submitting application…',lo:'ກຳລັງສົ່ງໃບສະໝັກ…',my:'လျှောက်လွှာ တင်နေပါသည်…'})[lang];
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
+    const documentFile = await prepareRegistrationDocument(file);
+    const bytes = new Uint8Array(await documentFile.arrayBuffer());
     let binary = '';
     for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
     const result = await fetch('/api/staging/registration', {
@@ -3350,8 +3383,13 @@ registration.addEventListener('submit', async event => {
     registration.reset();
     registration.hidden = true;
     status.textContent = copy.sent;
-  } catch {
-    feedback.textContent = copy.error;
+  } catch (error) {
+    feedback.textContent = error.message === 'registration_document_size' ? ({
+      th:'ไฟล์นี้ยังส่งไม่ได้ กรุณาแนบรูป JPG/PNG ที่อ่านชัด หรือ PDF ไม่เกิน 750 KB แล้วกดส่งอีกครั้ง',
+      en:'This file could not be submitted. Choose a clear JPG/PNG image or a PDF under 750 KB and try again.',
+      lo:'ສົ່ງໄຟລ໌ນີ້ບໍ່ໄດ້. ເລືອກຮູບ JPG/PNG ທີ່ຊັດ ຫຼື PDF ບໍ່ເກີນ 750 KB.',
+      my:'ဤဖိုင်ကို ပို့၍မရပါ။ ကြည်လင်သော JPG/PNG သို့မဟုတ် 750 KB အောက် PDF ကို ရွေးပါ။',
+    })[lang] : copy.error;
   } finally { submit.disabled = false; }
 });
 const attendance = document.getElementById('test-attendance');
