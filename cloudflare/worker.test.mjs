@@ -93,6 +93,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0017_leave_approval_routing.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('./migrations/0018_registration_mobile_office_gps.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('./migrations/0019_registration_nationality_address.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('./migrations/0024_office_staff_numbers.sql',import.meta.url),'utf8'));
   db.exec("INSERT INTO legacy_roster_preview VALUES ('LEGACY-1','HQ','สำนักงานใหญ่',1,'Example','Person','Tester',1)");
   db.exec("INSERT INTO employees (employee_code,line_user_id,payroll_group,role,home_branch_id,active) VALUES('TEST-OWNER','owner-line','office','OWNER','TEST-OFFICE',1),('TEST-MANAGER','manager-line','retail','MANAGER','TEST-OFFICE',1)");
   const env = {
@@ -336,7 +337,7 @@ test('staging attendance persists exactly one event per action and recovers retr
     ({nationality,contact_address,mobile,gender,birth_date,document_type})),
     [{nationality:'lao',contact_address:'Example address',mobile:'0812345678',gender:'woman',birth_date:'2000-12-10',document_type:'passport'}]);
   const documentPath = 'application-document?id=' + applied.application.application_id;
-  assert.equal((await api(documentPath, 'manager-token')).status, 404);
+  assert.equal((await api(documentPath, 'manager-token')).status, 403);
   assert.equal((await api(documentPath, 'test-token')).status, 403);
   const document = await api(documentPath, 'owner-token');
   assert.equal(document.status, 200);
@@ -348,6 +349,17 @@ test('staging attendance persists exactly one event per action and recovers retr
   const ownerStaff = (await (await api('staff-directory', 'owner-token')).json()).employees;
   const managerStaff = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(ownerStaff.some(person => person.nickname === 'Tester' && person.payroll_group === 'office'));
+  const registeredOfficeStaff = ownerStaff.find(person => person.nickname === 'Tester' && person.staff_code === 'OFF001');
+  assert.ok(registeredOfficeStaff);
+  const detailQuery = '?code=' + encodeURIComponent(registeredOfficeStaff.employee_code);
+  assert.equal((await api('staff-detail'+detailQuery,'manager-token')).status,404);
+  const staffFile = await api('staff-document'+detailQuery,'owner-token');
+  assert.equal(staffFile.status,200);
+  assert.equal(await staffFile.text(),'%PDF-1.7 test');
+  const staffProfile = await (await api('staff-detail'+detailQuery,'owner-token')).json();
+  assert.equal(staffProfile.profile.mobile,'0812345678');
+  assert.equal(staffProfile.profile.document_present,1);
+  assert.equal(Object.hasOwn(staffProfile.profile,'document_bytes'),false);
   assert.equal(managerStaff.length, 0);
   assert.ok(managerStaff.every(person => person.payroll_group === 'retail'));
   assert.ok(ownerStaff.every(person => !Object.hasOwn(person, 'line_user_id')));
@@ -608,7 +620,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal(pendingLeave.status, 201);
   const workQueue = await (await api('leave-review', 'owner-token')).json();
   const pending = workQueue.requests.find(row => row.start_date === '2026-12-20');
-  assert.equal(pending.branch_name, 'Test');
+  assert.equal(pending.branch_name, 'ออฟฟิศ');
   assert.equal(pending.usage.filter(row => row.year === 2026).length, 3);
   assert.deepEqual(pending.usage.find(row => row.year === 2026 && row.leave_type === 'VACATION'),
     { year:2026, leave_type:'VACATION', granted_days:5, used_days:0 });
@@ -659,6 +671,11 @@ test('staging attendance persists exactly one event per action and recovers retr
   }
   assert.equal((await api('attendance','office-lead-token',{...checkout,...gps,selfie:'/9j/2Q=='})).status,200);
   const officeDirectory = await (await api('staff-directory','office-lead-token')).json();
+  const managerProfile = await (await api('staff-detail'+detailQuery,'office-lead-token')).json();
+  assert.equal(managerProfile.profile.document_present,1);
+  assert.equal(managerProfile.canOpenDocument,false);
+  assert.equal(Object.hasOwn(managerProfile.profile,'identity_number'),false);
+  assert.equal((await api('staff-document'+detailQuery,'office-lead-token')).status,403);
   assert.ok(officeDirectory.employees.length);
   assert.ok(officeDirectory.employees.every(person => person.payroll_group === 'office'));
   assert.ok(officeDirectory.legacyEmployees.every(person => ['HQ','OFFICE'].includes(person.home_branch_id)));
@@ -741,12 +758,14 @@ test('staging attendance persists exactly one event per action and recovers retr
   const transfer = { source:'staging', employeeCode:'TEST-001', kind:'temporary', branchId:branch, startDate:date, endDate:date };
   assert.equal((await api(employeeChange, 'manager-token', transfer)).status, 403);
   assert.equal((await api(employeeChange, 'owner-token', {...transfer, branchId:'invalid'})).status, 400);
+  assert.equal((await api(employeeChange, 'owner-token', transfer)).status, 400);
+  db.prepare("UPDATE employees SET home_branch_id=?,payroll_group='retail' WHERE employee_code='TEST-001'").run(branch);
   assert.equal((await api(employeeChange, 'owner-token', transfer)).status, 201);
   assert.equal((await api(employeeChange, 'owner-token', transfer)).status, 409);
   const listedPerson = async () => (await (await api('staff-directory', 'owner-token')).json()).employees
     .find(person => person.employee_code === 'TEST-001');
   assert.equal((await listedPerson()).home_branch_id, branch);
-  assert.equal(db.prepare("SELECT home_branch_id FROM employees WHERE employee_code='TEST-001'").get().home_branch_id, 'TEST-OFFICE');
+  assert.equal(db.prepare("SELECT home_branch_id FROM employees WHERE employee_code='TEST-001'").get().home_branch_id, branch);
   assert.equal((await api(employeeChange, 'owner-token', {...transfer, kind:'permanent'})).status, 201);
   assert.equal((await listedPerson()).temporary, undefined);
   assert.equal(db.prepare("SELECT payroll_group FROM employees WHERE employee_code='TEST-001'").get().payroll_group, 'retail');
@@ -838,6 +857,18 @@ test('staging attendance persists exactly one event per action and recovers retr
   const endBreak = await (await onboarding('office-break','office-lead-token',{action:'END'})).json();
   assert.equal(endBreak.break.endedAt,'2026-12-10T02:01:00.000Z');
   assert.equal((await onboarding('office-break','office-lead-token',{action:'START'})).status,409);
+  const finalCheckOut = await onboarding('attendance','office-lead-token',{
+    action:'CHECK_OUT',key:'00000000-0000-0000-0000-000000000891',latitude:14.084,longitude:100.629515,
+    accuracy:10,selfie:'/9j/2Q==',
+  });
+  assert.equal(finalCheckOut.status,200);
+  assert.equal((await finalCheckOut.json()).event.work_date,'2026-12-10');
+  const officeShifts = db.prepare("SELECT work_date,action FROM attendance_events WHERE employee_code=? ORDER BY recorded_at")
+    .all(lead.employee_code).map(row => [row.work_date,row.action]);
+  assert.deepEqual(officeShifts,[
+    ['2026-12-09','CHECK_IN'],['2026-12-09','CHECK_OUT'],
+    ['2026-12-10','CHECK_IN'],['2026-12-10','CHECK_OUT'],
+  ]);
 
 
 });

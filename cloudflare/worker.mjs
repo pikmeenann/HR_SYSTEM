@@ -105,6 +105,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'team-attendance-export') return teamAttendanceExport(request, env, employee, identity.sub);
   if (operation === 'staff-finances' || operation === 'save-staff-finances') return staffFinances(request, env, employee, identity.sub, operation);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub, new URL(request.url).searchParams.get('purpose') === 'shifts');
+  if (operation === 'staff-detail' || operation === 'staff-document') return staffDetail(request, env, employee, operation, identity.sub);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
@@ -1356,15 +1357,18 @@ async function changeStaffEmployment(request, env, reviewer, subject) {
   if (!await staffChangesAvailable(db)) return response({ error: 'staff_changes_unavailable' }, 503);
   const archived = source === 'legacy' && await hasArchivedEmployeeMaster(db);
   const target = archived
-    ? await db.prepare(`SELECT p.active, e.employee_code AS account_code, e.role, e.active AS account_active
+    ? await db.prepare(`SELECT p.active, p.branch_code AS home_branch_id, e.employee_code AS account_code, e.role, e.active AS account_active
        FROM legacy_roster_preview p LEFT JOIN legacy_archive_Employee_Master a ON a.employee_code=p.employee_code
        LEFT JOIN employees e ON e.line_user_id=a.line_uid WHERE p.employee_code=?`).bind(employeeCode).first()
     : source === 'legacy'
-      ? await db.prepare('SELECT active FROM legacy_roster_preview WHERE employee_code=?').bind(employeeCode).first()
-      : await db.prepare(`SELECT active, employee_code AS account_code, role, active AS account_active FROM employees
+      ? await db.prepare('SELECT active,branch_code AS home_branch_id FROM legacy_roster_preview WHERE employee_code=?').bind(employeeCode).first()
+      : await db.prepare(`SELECT active, home_branch_id, employee_code AS account_code, role, active AS account_active FROM employees
        WHERE employee_code=? AND employee_code GLOB 'TEST-*' AND home_branch_id GLOB 'TEST-*'`).bind(employeeCode).first();
   if (!target || (target.account_code && (target.role !== 'STAFF' || !target.account_code.startsWith('TEST-')))) {
     return response({ error: 'employee_not_found' }, 404);
+  }
+  if (kind !== 'resignation' && staffBranchKey(target.home_branch_id) === 'OFFICE') {
+    return response({ error: 'office_transfer_not_available' }, 400);
   }
   if (kind !== 'resignation' && !(target.account_code ? target.account_active : target.active)) {
     return response({ error: 'staff_change_conflict' }, 409);
@@ -1421,7 +1425,15 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
   const today = bangkokWorkDate(new Date());
   const changes = available ? (await env.HR_DB.prepare(`SELECT c.*, b.name AS branch_name FROM staff_changes c
     LEFT JOIN branches b ON b.branch_id=c.branch_id ORDER BY c.rowid DESC`).all()).results : [];
-  const accounts = applyStaffChanges(results, changes, today, 'staging');
+  const numbered = !!await env.HR_DB.prepare("SELECT 1 FROM sqlite_schema WHERE name='office_staff_numbers'").first();
+  const numbers = numbered ? new Map((await env.HR_DB.prepare(`SELECT n.employee_code, printf('OFF%03d',n.number) AS staff_code
+    FROM office_staff_numbers n JOIN employees e ON e.employee_code=n.employee_code
+    WHERE ?='all' OR (e.role='STAFF' AND e.payroll_group=?)`).bind(managementScope(reviewer),reviewer.payroll_group).all()).results
+    .map(row => [row.employee_code,row.staff_code])) : new Map();
+  const accounts = applyStaffChanges(results, changes, today, 'staging')
+    .filter(person => !/^TEST-(?:LEGACY-|OFFICE-)/i.test(person.employee_code))
+    .map(person => ({...person, staff_code:numbers.get(person.employee_code) ?? null,
+      branch_name:person.home_branch_id === 'TEST-OFFICE' ? 'ออฟฟิศ' : person.branch_name}));
   const linked = legacyEmployees.length && changes.length && await hasArchivedEmployeeMaster(env.HR_DB)
     ? (await env.HR_DB.prepare(`SELECT a.employee_code, e.employee_code AS account_code FROM legacy_archive_Employee_Master a
         JOIN employees e ON e.line_user_id=a.line_uid WHERE e.role='STAFF' AND e.employee_code GLOB 'TEST-*'`).all()).results : [];
@@ -1433,6 +1445,65 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
     ({ history, resignation, temporary, permanent, scheduledPermanent, leave_owner_only, ...person }) => person);
   return response({ employees: limited(accounts), legacyEmployees: limited(roster), branches, today, staffResignationReasons,
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
+}
+
+async function staffDetail(request, env, viewer, operation, subject) {
+  const owner = viewer.role === 'OWNER';
+  if (!canManageTestStaff(env, viewer) || (operation === 'staff-document' && !owner)) {
+    return response({ error:'review_access_required' },403);
+  }
+  const {searchParams} = new URL(request.url);
+  const code = searchParams.get('code');
+  if (!code || code.length > 100) return response({error:'invalid_employee_code'},400);
+  const db = env.HR_DB;
+  if (searchParams.get('source') === 'legacy' && operation === 'staff-detail') {
+    if (!await canReadLegacyTeam(env,viewer,subject)) return response({error:'review_access_required'},403);
+    const row = await db.prepare(`SELECT m.first_name,m.last_name,m.nickname,m.birth_date,
+      CASE WHEN p.branch_code IN ('HQ','OFFICE') THEN 'ออฟฟิศ' ELSE p.branch_name END AS branch_name,
+      (SELECT phone FROM legacy_archive_Employee_Contact c WHERE c.employee_code=m.employee_code ORDER BY _source_row DESC LIMIT 1) AS mobile,
+      (SELECT current_address FROM legacy_archive_Employee_Contact c WHERE c.employee_code=m.employee_code ORDER BY _source_row DESC LIMIT 1) AS current_address,
+      (SELECT registered_address FROM legacy_archive_Employee_Contact c WHERE c.employee_code=m.employee_code ORDER BY _source_row DESC LIMIT 1) AS registered_address,
+      (SELECT bank_name FROM legacy_archive_Employee_Payroll_Profile f WHERE f.employee_code=m.employee_code ORDER BY _source_row DESC LIMIT 1) AS bank_name,
+      (SELECT bank_account_no FROM legacy_archive_Employee_Payroll_Profile f WHERE f.employee_code=m.employee_code ORDER BY _source_row DESC LIMIT 1) AS bank_account_no,
+      EXISTS(SELECT 1 FROM legacy_archive_Employee_Documents d WHERE d.employee_code=m.employee_code
+        AND (nullif(trim(d.file_name),'') IS NOT NULL OR upper(trim(d.doc_status)) IN ('UPLOADED','VERIFIED'))) AS document_present
+      FROM legacy_archive_Employee_Master m JOIN legacy_roster_preview p ON p.employee_code=m.employee_code
+      WHERE m.employee_code=? AND (?=1 OR (${branchPayroll('p.branch_code')}=? AND ${legacyStaffOnly('m')}))`)
+      .bind(code,Number(owner),viewer.payroll_group).first();
+    return row ? response({profile:row,canOpenDocument:false}) : response({error:'employee_not_found'},404);
+  }
+  if (!code.startsWith('TEST-')) return response({error:'invalid_employee_code'},400);
+  const profile = await db.prepare(`SELECT e.line_user_id, CASE WHEN e.home_branch_id='TEST-OFFICE' THEN 'ออฟฟิศ' ELSE b.name END AS branch_name,
+    a.first_name,a.last_name,a.nickname,a.gender,a.birth_date,a.mobile,a.contact_address,a.nationality,a.document_type,
+    length(a.document_bytes)>0 AS document_present
+    FROM employees e JOIN branches b ON b.branch_id=e.home_branch_id
+    LEFT JOIN employee_applications a ON a.line_user_id=e.line_user_id AND a.status='APPROVED'
+    WHERE e.employee_code=? AND e.home_branch_id GLOB 'TEST-*'
+      AND e.role<>'OWNER' AND (?=1 OR (e.role='STAFF' AND e.payroll_group=?))`)
+    .bind(code,Number(owner),viewer.payroll_group).first();
+  if (!profile) return response({error:'employee_not_found'},404);
+  if (operation === 'staff-document') {
+    const file = await db.prepare(`SELECT document_mime,document_bytes FROM employee_applications
+      WHERE line_user_id=? AND status='APPROVED'`).bind(profile.line_user_id).first();
+    if (!file?.document_bytes || !['image/jpeg','image/png','application/pdf'].includes(file.document_mime)) {
+      return response({error:'document_not_found'},404);
+    }
+    return new Response(new Uint8Array(file.document_bytes), {headers:{
+      'Content-Type':file.document_mime, 'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
+    }});
+  }
+  const {line_user_id, ...application} = profile;
+  const {profile:baseline} = await profileBaseline(db,line_user_id);
+  const hasChanges = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='profile_changes'").first();
+  const full = hasChanges ? await db.prepare(`SELECT profile_json FROM profile_changes WHERE employee_code=? AND status='APPROVED'
+    AND json_extract(profile_json,'$.registration_only') IS NULL ORDER BY rowid DESC LIMIT 1`).bind(code).first() : null;
+  const approved = hasChanges ? await approvedRegistrationProfile(db,code) : null;
+  const merged = {...baseline,...Object.fromEntries(Object.entries(application).filter(([,value]) => value != null)),
+    ...(full ? JSON.parse(full.profile_json) : {}),...approved};
+  const fields = ['first_name','last_name','nickname','branch_name','gender','birth_date','mobile','contact_address',
+    'current_address','registered_address','nationality','bank_name','bank_account_no','document_present'];
+  if (owner) fields.push('document_type','identity_type','identity_number');
+  return response({profile:Object.fromEntries(fields.map(key => [key,merged[key] ?? null])),canOpenDocument:owner && !!profile.document_present});
 }
 
 function financeGroup(person) {
@@ -1796,6 +1867,15 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
     }
     daily = [...dailyMap.values()];
   }
+  if (brand.payroll === 'office') for (const day of daily) {
+    if (day.checkIn && day.checkOut && day.checkOut > day.checkIn) {
+      try {
+        if (isCompanyHoliday('office',day.work_date)) day.workMultiplier = 2;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    }
+  }
   return response({ branches, branch, people, employee, period, periods, daily });
 }
 
@@ -1933,6 +2013,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   const db = env.HR_DB;
   const scope = "o.branch_id GLOB 'TEST-*' AND ? IN ('all', " + branchPayroll('o.branch_id') + ")";
   if (operation === 'application-document') {
+    if (!owner) return response({error:'review_access_required'},403);
     const id = new URL(request.url).searchParams.get('id');
     const document = await db.prepare(
       'SELECT a.document_mime, a.document_bytes FROM employee_applications a ' +
@@ -1950,7 +2031,7 @@ async function reviewApplications(request, env, reviewer, operation) {
   }
   if (operation === 'application-list') {
     const { results } = await db.prepare(
-      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile, a.contact_address, a.nationality, a.gender, a.birth_date " +
+      "SELECT a.application_id, a.first_name, a.last_name, a.nickname, o.label, o.branch_id, a.document_type, a.mobile, a.contact_address, a.nationality, a.gender, a.birth_date, length(a.document_bytes)>0 AS document_present " +
       "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
       "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
     ).bind(managementScope(reviewer)).all();
@@ -3206,6 +3287,7 @@ async function loadApplicationReview() {
       ['สังกัด',application.label],['เพศ',({man:'ชาย',woman:'หญิง',another:'LGBTQ'})[application.gender]],
       ['วันเกิด',application.birth_date],['เบอร์มือถือ',application.mobile],['ที่อยู่ที่ติดต่อได้',application.contact_address],
       ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'หนังสือเดินทาง'})[application.document_type]],
+      ['เอกสารแนบ',application.document_present ? '✓ มี' : '✕ ไม่มี'],
     ],true));
     const download = document.createElement('button');
     download.type = 'button';
@@ -3232,7 +3314,7 @@ async function loadApplicationReview() {
         download.disabled = false;
       }
     };
-    item.append(download);
+    if (canAssignOfficeManager && application.document_present) item.append(download);
     const role = document.createElement('select');
     if (canAssignOfficeManager && application.branch_id === 'TEST-OFFICE') {
       role.append(new Option('พนักงานออฟฟิศ', 'STAFF'), new Option('หัวหน้าออฟฟิศ', 'OFFICE_MANAGER'));
@@ -4411,7 +4493,7 @@ function renderPersonCalendars(period, people, daily, legacy) {
     const checkOut = overviewTime(row.checkOut, legacy);
     // Same visual estimate as the original calendar, never actual payroll OT.
     const ot = checkIn && checkOut ? Math.max(0, Math.round((checkOut - checkIn) / 60000) - 540) : 0;
-    byPerson.get(row.employee_code).set(row.work_date, { checkIn, checkOut, ot, leave: row.leave });
+    byPerson.get(row.employee_code).set(row.work_date, { checkIn, checkOut, ot, leave: row.leave, workMultiplier:row.workMultiplier });
   }
   const today = formatThaiDate(new Date());
   document.getElementById('attendance-calendar').replaceChildren(...people.map(person => {
@@ -4458,6 +4540,7 @@ function renderPersonCalendars(period, people, daily, legacy) {
         const lines = day.leave ? ['ลา'] : [
           day.checkIn ? 'เข้า ' + thaiClock.format(day.checkIn) : 'ไม่มีเวลาเข้า',
           day.checkOut ? 'ออก ' + thaiClock.format(day.checkOut) : 'ไม่มีเวลาออก',
+          day.workMultiplier === 2 ? 'ค่าแรงวันหยุด ×2' : '',
           day.ot > 0 ? 'OT~ ' + Math.floor(day.ot / 60) + ' ชม. ' + (day.ot % 60) + ' นาที' : '',
         ];
         for (const line of lines.filter(Boolean)) {
@@ -5095,6 +5178,7 @@ function legacyAttendancePanel(employeeCode) {
 }
 
 function employmentActions(person, legacy) {
+  const office = staffGroupKey(person.home_branch_id) === 'OFFICE';
   const panel = document.createElement('div');
   panel.className = 'staff-management';
   const title = document.createElement('h3');
@@ -5131,12 +5215,15 @@ function employmentActions(person, legacy) {
     return label;
   };
   const kind = document.createElement('select');
-  kind.append(new Option('เลือกการจัดการ', ''), new Option('ย้ายสาขาชั่วคราว', 'temporary'),
-    new Option('ย้ายสาขาถาวร', 'permanent'), new Option('บันทึกลาออกและปิดสิทธิ์', 'resignation'));
-  if (!person.active) {
-    kind.options[1].disabled = true;
-    kind.options[2].disabled = true;
+  if (!office) {
+    kind.append(new Option('เลือกการจัดการ', ''), new Option('ย้ายสาขาชั่วคราว', 'temporary'),
+      new Option('ย้ายสาขาถาวร', 'permanent'));
+    if (!person.active) {
+      kind.options[1].disabled = true;
+      kind.options[2].disabled = true;
+    }
   }
+  kind.append(new Option('บันทึกลาออกและปิดสิทธิ์', 'resignation'));
   kind.required = true;
   field('การจัดการ', kind);
   const branch = document.createElement('select');
@@ -5229,7 +5316,7 @@ function renderStaffList() {
   const dataset = legacy ? legacyStaff : staff;
   const terms = staffSearchText(staffSearch.value).trim().split(/\\s+/).filter(Boolean);
   const visible = dataset.filter(person => {
-    const haystack = staffSearchText([person.employee_code, person.first_name, person.last_name, person.nickname].join(' '));
+    const haystack = staffSearchText([person.staff_code, person.employee_code, person.first_name, person.last_name, person.nickname].join(' '));
     return (!staffBranch.value || staffGroupKey(person.home_branch_id) === staffBranch.value) &&
       (!staffActive.value || String(person.active) === staffActive.value) &&
       terms.every(term => haystack.includes(term));
@@ -5250,7 +5337,7 @@ function renderStaffList() {
     const identity = document.createElement('span');
     const fullName = document.createElement('strong');
     fullName.className = 'staff-name';
-    fullName.textContent = name ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.employee_code;
+    fullName.textContent = name ? name + (person.nickname ? ' (' + person.nickname + ')' : '') : person.staff_code || person.employee_code;
     const activeLabel = !legacy && person.active && person.role === 'MANAGER' && person.payroll_group === 'office'
       ? 'หัวหน้าออฟฟิศ' : person.resignation ? 'ลาออกแล้ว' :
       legacy ? (person.active ? 'ใช้งาน' : 'ปิดใช้งาน') : (person.active ? 'เปิดสิทธิ์' : 'ปิดสิทธิ์');
@@ -5259,7 +5346,7 @@ function renderStaffList() {
     if (name) {
       const code = document.createElement('span');
       code.className = 'staff-code';
-      code.textContent = person.employee_code;
+      code.textContent = person.staff_code || person.employee_code;
       meta.append(code);
     }
     const state = document.createElement('span');
@@ -5280,10 +5367,58 @@ function renderStaffList() {
     body.className = 'staff-profile';
     profile.append(summary, body);
 
-    if (!legacy) body.append(staffFields([['ชื่อ-นามสกุล', name || '—'], ['ชื่อเล่น', person.nickname || '—'],
-      ['สาขา', person.branch_name || '—'], ['รอบตัดเวลา', person.payroll_group === 'office' ? '26–25' : '21–20']], true));
-    if (legacy && !canChangeStaffAccess) body.append(staffFields([['ชื่อ-นามสกุล', name || '—'],
-      ['ชื่อเล่น', person.nickname || '—'], ['สาขา', person.branch_name || '—']], true));
+    if (!legacy || !canChangeStaffAccess) {
+      const details = document.createElement('div');
+      const status = document.createElement('p');
+      status.setAttribute('role','status');
+      body.append(details,status);
+      let loaded = false;
+      let loading = false;
+      profile.addEventListener('toggle', async () => {
+        if (!profile.open || loading || loaded) return;
+        loading = true;
+        status.textContent = 'กำลังโหลดข้อมูลพนักงาน…';
+        const query = '?code=' + encodeURIComponent(person.employee_code) + (legacy ? '&source=legacy' : '');
+        try {
+          const result = await fetch('/api/staging/staff-detail' + query,{headers:requestHeaders()});
+          if (!result.ok) throw new Error();
+          const {profile:data,canOpenDocument} = await result.json();
+          const titles = {first_name:'ชื่อ',last_name:'นามสกุล',nickname:'ชื่อเล่น',branch_name:'สาขา',mobile:'เบอร์โทร',
+            birth_date:'วันเกิด',gender:'เพศ',nationality:'สัญชาติ',contact_address:'ที่อยู่ที่ติดต่อได้',
+            current_address:'ที่อยู่ปัจจุบัน',registered_address:'ที่อยู่ตามทะเบียนบ้าน',bank_name:'ธนาคาร',
+            bank_account_no:'เลขบัญชี',identity_number:'เลขเอกสาร'};
+          const labels = {man:'ชาย',woman:'หญิง',another:'LGBTQ',thai:'ไทย',lao:'ลาว',myanmar:'พม่า'};
+          const rows = Object.entries(titles).filter(([field]) => Object.hasOwn(data,field)).map(([field,label]) =>
+            [label,field === 'gender' || field === 'nationality' ? labels[data[field]] || data[field] || '—' : data[field] || '—']);
+          if (key === 'OFFICE') rows.push(['เวลางาน','จันทร์–เสาร์ 07:30–16:30 น.']);
+          rows.push([(data.document_type === 'passport' ? 'หนังสือเดินทาง' : data.document_type === 'id_card' ? 'บัตรประชาชน' : 'เอกสาร'),
+            data.document_present ? '✓ มี' : '✕ ไม่มี']);
+          details.replaceChildren(staffFields(rows,true));
+          if (canOpenDocument) {
+            const open = document.createElement('button');
+            open.type = 'button';
+            open.textContent = 'เปิดเอกสาร';
+            open.onclick = async () => {
+              const destination = window.open('about:blank','_blank');
+              if (!destination) {status.textContent = 'กรุณาอนุญาตให้เปิดหน้าต่างเอกสาร'; return;}
+              destination.opener = null;
+              try {
+                const file = await fetch('/api/staging/staff-document'+query,{headers:requestHeaders()});
+                if (!file.ok) throw new Error();
+                const url = URL.createObjectURL(await file.blob());
+                destination.location.href = url;
+                setTimeout(() => URL.revokeObjectURL(url),120000);
+              } catch {destination.close(); status.textContent = 'เปิดเอกสารไม่ได้ กรุณาลองใหม่';}
+            };
+            details.append(open);
+          }
+          loaded = true;
+          status.textContent = '';
+        } catch {
+          status.textContent = 'โหลดรายละเอียดไม่ได้ กรุณาปิดแล้วเปิดรายการอีกครั้ง';
+        } finally {loading = false;}
+      });
+    }
     if (legacy && canChangeStaffAccess) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -5335,60 +5470,6 @@ function renderStaffList() {
     }
     if (canChangeStaffAccess && (legacy || person.role === 'STAFF')) body.append(employmentActions(person, legacy));
     row.append(profile);
-    if (!legacy && canChangeStaffAccess && person.active && person.role === 'STAFF' &&
-      person.payroll_group === 'office' && person.home_branch_id === 'TEST-OFFICE') {
-      const approvalLabel = document.createElement('label');
-      approvalLabel.append('ผู้อนุมัติวันลา');
-      const approval = document.createElement('select');
-      approval.append(new Option('หัวหน้าออฟฟิศหรือเจ้าของ','team'), new Option('เจ้าของเท่านั้น','owner'));
-      approval.value = person.leave_owner_only ? 'owner' : 'team';
-      approvalLabel.append(approval);
-      const saveApprover = document.createElement('button');
-      saveApprover.type = 'button';
-      saveApprover.textContent = 'บันทึกผู้อนุมัติวันลา';
-      saveApprover.onclick = async () => {
-        saveApprover.disabled = approval.disabled = true;
-        try {
-          const result = await fetch('/api/staging/set-leave-approver', {
-            method:'POST', headers:requestHeaders(),
-            body:JSON.stringify({employeeCode:person.employee_code,ownerOnly:approval.value === 'owner'}),
-          });
-          if (!result.ok) throw new Error();
-          person.leave_owner_only = Number(approval.value === 'owner');
-          staffStatus.textContent = 'บันทึกผู้อนุมัติวันลาแล้ว';
-        } catch {
-          staffStatus.textContent = 'บันทึกผู้อนุมัติวันลาไม่ได้ กรุณาลองใหม่';
-        } finally {
-          saveApprover.disabled = approval.disabled = false;
-        }
-      };
-      const approvalGroup = document.createElement('div');
-      approvalGroup.className = 'staff-management';
-      approvalGroup.append(approvalLabel,saveApprover);
-      body.append(approvalGroup);
-      const promote = document.createElement('button');
-      promote.type = 'button';
-      promote.textContent = 'แต่งตั้งเป็นหัวหน้าออฟฟิศ';
-      promote.onclick = async () => {
-        if (!window.confirm('แต่งตั้ง ' + (name || person.employee_code) +
-          ' ให้ดูเวลาเข้า–ออกและอนุมัติใบลาของพนักงานออฟฟิศได้ใช่ไหม?')) return;
-        promote.disabled = true;
-        try {
-          const result = await fetch('/api/staging/promote-office-manager', {
-            method:'POST', headers:requestHeaders(), body:JSON.stringify({employeeCode:person.employee_code}),
-          });
-          if (!result.ok) throw new Error();
-          openStaffCode = person.employee_code;
-          await loadStaffDirectory();
-          staffStatus.textContent = 'แต่งตั้งหัวหน้าออฟฟิศแล้ว';
-        } catch {
-          staffStatus.textContent = 'แต่งตั้งไม่ได้ กรุณาเปิดรายชื่อใหม่เพื่อตรวจสถานะบัญชีและสาขา';
-        } finally {
-          promote.disabled = false;
-        }
-      };
-      body.append(promote);
-    }
     if (!legacy && canChangeStaffAccess && person.role === 'STAFF' && !person.resignation) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -6036,6 +6117,8 @@ export default {
       ['GET /api/staging/staff-finances', 'staff-finances'],
       ['POST /api/staging/staff-finances', 'save-staff-finances'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
+      ['GET /api/staging/staff-detail', 'staff-detail'],
+      ['GET /api/staging/staff-document', 'staff-document'],
       ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],
       ['GET /api/staging/legacy-attendance-history', 'legacy-attendance-history'],
       ['GET /api/staging/staff-attendance-photo', 'staff-attendance-photo'],
