@@ -1434,6 +1434,17 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
     .filter(person => !/^TEST-(?:LEGACY-|OFFICE-)/i.test(person.employee_code))
     .map(person => ({...person, staff_code:numbers.get(person.employee_code) ?? null,
       branch_name:person.home_branch_id === 'TEST-OFFICE' ? 'ออฟฟิศ' : person.branch_name}));
+  const officeOrder = new Map([
+    ['OFF001',1], ['OFF003',2], ['OFF007',4], ['OFF005',5], ['OFF004',6],
+    ['OFF008',7], ['OFF002',8], ['OFF006',10],
+  ]);
+  const reserved = new Map([['ปอง',3],['แหวน',9]]);
+  const officeNumber = person => Number(person.staff_code?.slice(3)) || Number.MAX_SAFE_INTEGER;
+  const officePosition = person => officeOrder.get(person.staff_code) ??
+    reserved.get(person.nickname?.trim()) ?? 11;
+  const officeAccounts = accounts.filter(person => person.home_branch_id === 'TEST-OFFICE')
+    .sort((a,b) => officePosition(a)-officePosition(b) || officeNumber(a)-officeNumber(b));
+  const otherAccounts = accounts.filter(person => person.home_branch_id !== 'TEST-OFFICE');
   const linked = legacyEmployees.length && changes.length && await hasArchivedEmployeeMaster(env.HR_DB)
     ? (await env.HR_DB.prepare(`SELECT a.employee_code, e.employee_code AS account_code FROM legacy_archive_Employee_Master a
         JOIN employees e ON e.line_user_id=a.line_uid WHERE e.role='STAFF' AND e.employee_code GLOB 'TEST-*'`).all()).results : [];
@@ -1443,7 +1454,7 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
   // Restrict management history to owners, including reasons and notes.
   const limited = rows => reviewer.role === 'OWNER' ? rows : rows.map(
     ({ history, resignation, temporary, permanent, scheduledPermanent, leave_owner_only, ...person }) => person);
-  return response({ employees: limited(accounts), legacyEmployees: limited(roster), branches, today, staffResignationReasons,
+  return response({ employees: limited([...officeAccounts,...otherAccounts]), legacyEmployees: limited(roster), branches, today, staffResignationReasons,
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
 }
 
