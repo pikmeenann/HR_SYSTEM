@@ -674,7 +674,9 @@ test('staging attendance persists exactly one event per action and recovers retr
   const managerProfile = await (await api('staff-detail'+detailQuery,'office-lead-token')).json();
   assert.equal(managerProfile.profile.document_present,1);
   assert.equal(managerProfile.canOpenDocument,false);
-  assert.equal(Object.hasOwn(managerProfile.profile,'identity_number'),false);
+  assert.deepEqual(Object.keys(managerProfile.profile).sort(), [
+    'branch_name','contact_address','document_present','first_name','last_name','mobile','nickname',
+  ]);
   assert.equal((await api('staff-document'+detailQuery,'office-lead-token')).status,403);
   assert.ok(officeDirectory.employees.length);
   assert.ok(officeDirectory.employees.every(person => person.payroll_group === 'office'));

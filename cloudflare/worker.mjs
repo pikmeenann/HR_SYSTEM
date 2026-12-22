@@ -1447,6 +1447,12 @@ async function staffDirectory(env, reviewer, subject, staffOnly = false) {
     canChangeAccess: reviewer.role === 'OWNER', canManageEmployment: available && reviewer.role === 'OWNER' });
 }
 
+function staffContactSummary(profile) {
+  const {first_name,last_name,nickname,branch_name,mobile,contact_address,current_address,document_present} = profile;
+  return {first_name,last_name,nickname,branch_name,mobile,contact_address:contact_address || current_address || null,
+    document_present:Number(Boolean(document_present))};
+}
+
 async function staffDetail(request, env, viewer, operation, subject) {
   const owner = viewer.role === 'OWNER';
   if (!canManageTestStaff(env, viewer) || (operation === 'staff-document' && !owner)) {
@@ -1470,7 +1476,7 @@ async function staffDetail(request, env, viewer, operation, subject) {
       FROM legacy_archive_Employee_Master m JOIN legacy_roster_preview p ON p.employee_code=m.employee_code
       WHERE m.employee_code=? AND (?=1 OR (${branchPayroll('p.branch_code')}=? AND ${legacyStaffOnly('m')}))`)
       .bind(code,Number(owner),viewer.payroll_group).first();
-    return row ? response({profile:row,canOpenDocument:false}) : response({error:'employee_not_found'},404);
+    return row ? response({profile:owner ? row : staffContactSummary(row),canOpenDocument:false}) : response({error:'employee_not_found'},404);
   }
   if (!code.startsWith('TEST-')) return response({error:'invalid_employee_code'},400);
   const profile = await db.prepare(`SELECT e.line_user_id, CASE WHEN e.home_branch_id='TEST-OFFICE' THEN 'ออฟฟิศ' ELSE b.name END AS branch_name,
@@ -1500,10 +1506,11 @@ async function staffDetail(request, env, viewer, operation, subject) {
   const approved = hasChanges ? await approvedRegistrationProfile(db,code) : null;
   const merged = {...baseline,...Object.fromEntries(Object.entries(application).filter(([,value]) => value != null)),
     ...(full ? JSON.parse(full.profile_json) : {}),...approved};
+  if (!owner) return response({profile:staffContactSummary(merged),canOpenDocument:false});
   const fields = ['first_name','last_name','nickname','branch_name','gender','birth_date','mobile','contact_address',
     'current_address','registered_address','nationality','bank_name','bank_account_no','document_present'];
-  if (owner) fields.push('document_type','identity_type','identity_number');
-  return response({profile:Object.fromEntries(fields.map(key => [key,merged[key] ?? null])),canOpenDocument:owner && !!profile.document_present});
+  fields.push('document_type','identity_type','identity_number');
+  return response({profile:Object.fromEntries(fields.map(key => [key,merged[key] ?? null])),canOpenDocument:!!profile.document_present});
 }
 
 function financeGroup(person) {
@@ -2035,7 +2042,9 @@ async function reviewApplications(request, env, reviewer, operation) {
       "FROM employee_applications a JOIN registration_options o ON o.option_id = a.option_id " +
       "WHERE a.status = 'PENDING' AND o.active = 1 AND " + scope + " ORDER BY a.submitted_at LIMIT 100"
     ).bind(managementScope(reviewer)).all();
-    return response({ applications: results, canAssignOfficeManager: owner });
+    const visible = owner ? results : results.map(row => ({...staffContactSummary(row),
+      application_id:row.application_id,label:row.label}));
+    return response({ applications: visible, canAssignOfficeManager: owner });
   }
   const data = await request.json().catch(() => null);
   if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
@@ -3283,11 +3292,13 @@ async function loadApplicationReview() {
     const name = document.createElement('h3');
     name.textContent = application.first_name + ' ' + application.last_name + ' (' + application.nickname + ')';
     item.append(name,staffFields([
+      ...(canAssignOfficeManager ? [
       ['สัญชาติ',({thai:'ไทย',lao:'ลาว',myanmar:'พม่า'})[application.nationality]],
-      ['สังกัด',application.label],['เพศ',({man:'ชาย',woman:'หญิง',another:'LGBTQ'})[application.gender]],
-      ['วันเกิด',application.birth_date],['เบอร์มือถือ',application.mobile],['ที่อยู่ที่ติดต่อได้',application.contact_address],
+      ['เพศ',({man:'ชาย',woman:'หญิง',another:'LGBTQ'})[application.gender]],['วันเกิด',application.birth_date],
       ['ประเภทเอกสาร',({id_card:'บัตรประชาชน',passport:'หนังสือเดินทาง'})[application.document_type]],
-      ['เอกสารแนบ',application.document_present ? '✓ มี' : '✕ ไม่มี'],
+      ] : [['ชื่อ-นามสกุล',[application.first_name,application.last_name].filter(Boolean).join(' ')],['ชื่อเล่น',application.nickname]]),
+      ['สาขา',application.label],['เบอร์โทร',application.mobile],['ที่อยู่ที่ติดต่อได้',application.contact_address],
+      ['เอกสาร (บัตรประชาชน/พาสปอร์ต)',application.document_present ? '✓ มี' : '✕ ไม่มี'],
     ],true));
     const download = document.createElement('button');
     download.type = 'button';
@@ -5051,7 +5062,14 @@ function staffSearchText(value) {
 
 function archiveFieldValue(label, value) {
   if (typeof value !== 'string') return value;
+  if (label === 'เบอร์โทร') {
+    const digits = value.replace(/[^0-9+]/g,'').replace(/^[+]66(?=[0-9]{9}$)/,'0');
+    if (/^[0-9]{10}$/.test(digits)) return digits.slice(0,3)+'-'+digits.slice(3,6)+'-'+digits.slice(6);
+  }
   if (['วันเกิด', 'วันเริ่มงาน', 'วันหมดอายุ'].includes(label) && /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T00:00:00)?$/.test(value)) {
+    if (label === 'วันเกิด') {
+      return value.slice(8,10)+'/'+value.slice(5,7)+'/'+(Number(value.slice(0,4))+543)+' พ.ศ.';
+    }
     return formatThaiDate(value.slice(0, 10));
   }
   if (label === 'วันเวลา' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?$/.test(value)) {
@@ -5383,15 +5401,16 @@ function renderStaffList() {
           const result = await fetch('/api/staging/staff-detail' + query,{headers:requestHeaders()});
           if (!result.ok) throw new Error();
           const {profile:data,canOpenDocument} = await result.json();
-          const titles = {first_name:'ชื่อ',last_name:'นามสกุล',nickname:'ชื่อเล่น',branch_name:'สาขา',mobile:'เบอร์โทร',
-            birth_date:'วันเกิด',gender:'เพศ',nationality:'สัญชาติ',contact_address:'ที่อยู่ที่ติดต่อได้',
+          const titles = {nickname:'ชื่อเล่น',branch_name:'สาขา',mobile:'เบอร์โทร',contact_address:'ที่อยู่ที่ติดต่อได้',
+            birth_date:'วันเกิด',gender:'เพศ',nationality:'สัญชาติ',
             current_address:'ที่อยู่ปัจจุบัน',registered_address:'ที่อยู่ตามทะเบียนบ้าน',bank_name:'ธนาคาร',
             bank_account_no:'เลขบัญชี',identity_number:'เลขเอกสาร'};
           const labels = {man:'ชาย',woman:'หญิง',another:'LGBTQ',thai:'ไทย',lao:'ลาว',myanmar:'พม่า'};
-          const rows = Object.entries(titles).filter(([field]) => Object.hasOwn(data,field)).map(([field,label]) =>
-            [label,field === 'gender' || field === 'nationality' ? labels[data[field]] || data[field] || '—' : data[field] || '—']);
-          if (key === 'OFFICE') rows.push(['เวลางาน','จันทร์–เสาร์ 07:30–16:30 น.']);
-          rows.push([(data.document_type === 'passport' ? 'หนังสือเดินทาง' : data.document_type === 'id_card' ? 'บัตรประชาชน' : 'เอกสาร'),
+          const rows = [['ชื่อ-นามสกุล',[data.first_name,data.last_name].filter(Boolean).join(' ')],
+            ...Object.entries(titles).filter(([field]) => Object.hasOwn(data,field)).map(([field,label]) =>
+              [label,field === 'gender' || field === 'nationality' ? labels[data[field]] || data[field] || '—' : data[field] || '—'])];
+          if (canChangeStaffAccess && key === 'OFFICE') rows.push(['เวลางาน','จันทร์–เสาร์ 07:30–16:30 น.']);
+          rows.push([(data.document_type === 'passport' ? 'หนังสือเดินทาง' : data.document_type === 'id_card' ? 'บัตรประชาชน' : 'เอกสาร (บัตรประชาชน/พาสปอร์ต)'),
             data.document_present ? '✓ มี' : '✕ ไม่มี']);
           details.replaceChildren(staffFields(rows,true));
           if (canOpenDocument) {
