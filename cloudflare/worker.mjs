@@ -106,6 +106,7 @@ async function readMyEmployee(request, env, operation) {
   if (operation === 'staff-finances' || operation === 'save-staff-finances') return staffFinances(request, env, employee, identity.sub, operation);
   if (operation === 'staff-directory') return staffDirectory(env, employee, identity.sub, new URL(request.url).searchParams.get('purpose') === 'shifts');
   if (operation === 'staff-detail' || operation === 'staff-document') return staffDetail(request, env, employee, operation, identity.sub);
+  if (operation === 'company-notices') return companyNotices(env, employee);
   if (operation === 'legacy-employee-record') return legacyEmployeeRecord(request, env, employee, identity.sub);
   if (operation === 'legacy-attendance-history') return legacyAttendanceHistory(request, env, employee, identity.sub);
   if (operation === 'staff-attendance-photo') return staffAttendancePhoto(request, env, employee);
@@ -462,6 +463,30 @@ function canManageTestStaff(env, reviewer) {
 
 function managementScope(employee) {
   return employee.role === 'OWNER' ? 'all' : employee.payroll_group;
+}
+
+function companyNotices(env, employee) {
+  if (!canManageTestStaff(env, employee)) return response({error:'review_access_required'},403);
+  const holidays = [];
+  if (employee.role === 'OWNER' || employee.payroll_group === 'office') {
+    holidays.push({title:'วันหยุดนักขัตฤกษ์ · ออฟฟิศ ปี 2570', lines:[
+      '1 ม.ค. วันขึ้นปีใหม่ · 6 ก.พ. ตรุษจีน (วันเที่ยว) · 22 ก.พ. วันมาฆบูชา',
+      '14–15 เม.ย. วันสงกรานต์ · 3 พ.ค. วันหยุดชดเชยวันแรงงานแห่งชาติ',
+      '3 มิ.ย. วันเฉลิมพระชนมพรรษาสมเด็จพระนางเจ้าฯ พระบรมราชินี · 28 ก.ค. วันเฉลิมพระชนมพรรษาพระบาทสมเด็จพระเจ้าอยู่หัว',
+      '12 ส.ค. วันแม่แห่งชาติ · 17 ส.ค. วันหยุดหลังสารทจีน',
+      '6 ธ.ค. วันหยุดชดเชยวันพ่อแห่งชาติ · 10 ธ.ค. วันรัฐธรรมนูญ · 31 ธ.ค. วันสิ้นปี',
+      'ตามประกาศออฟฟิศ หากมาทำงานในวันที่ระบุ จะได้รับค่าแรง ×2',
+    ]});
+  }
+  if (employee.role === 'OWNER' || employee.payroll_group === 'retail') {
+    holidays.push({title:'วันหยุดนักขัตฤกษ์ · หน้าร้าน ปี 2570',lines:['รอตารางวันหยุดหน้าร้านฉบับยืนยัน']});
+  }
+  return response({notices:[...holidays, {title:'สิทธิ์การลา', lines:[
+    'ลาป่วยได้เท่าที่ป่วยจริง โดยได้รับค่าจ้างไม่เกิน 30 วันทำงานต่อปี',
+    'วันหยุดพักผ่อนประจำปีขั้นต่ำ 6 วันทำงานเมื่อทำงานติดต่อกันครบ 1 ปี จำนวนวันที่บริษัทให้จริงรอยืนยัน',
+    'ลากิจธุระอันจำเป็นอย่างน้อย 3 วันทำงานต่อปี โดยได้รับค่าจ้างไม่เกิน 3 วันทำงานต่อปี',
+    'ลางานศพ ทำหรือต่อใบขับขี่ และทำบัตรประชาชน รอตรวจว่าจะใช้ลากิจหรือสวัสดิการบริษัท และกำหนดหลักฐานกับขั้นตอนแจ้งลา',
+  ], source:'https://lb.mol.go.th/en/labor-protection'}]});
 }
 
 const branchPayroll = expression => "CASE WHEN " + expression + " IN ('HQ','OFFICE','TEST-OFFICE') THEN 'office' ELSE 'retail' END";
@@ -2805,6 +2830,11 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <label>รหัสเชื่อมบัญชี <input name="code" autocomplete="off" required maxlength="32"></label>
     <button type="submit">ผูกบัญชี</button>
   </form>
+  <section class="card" id="company-notices" hidden>
+    <h2>ประกาศบริษัท</h2>
+    <p>ฉบับร่างสำหรับเจ้าของและหัวหน้าตรวจทาน</p>
+    <div id="company-notice-list" aria-live="polite"></div>
+  </section>
   <section class="card" id="staff-directory" hidden>
     <h2>👥 รายชื่อพนักงาน</h2>
     <div class="staff-filters" id="staff-filters" hidden>
@@ -3596,6 +3626,7 @@ for (const input of document.querySelectorAll('input[type="date"], input[type="d
 const requestHeaders = () => ({Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json'});
 const managerPages = [
   ['ภาพรวม', [
+    ['ประกาศบริษัท', 'company-notices', 'วันหยุดนักขัตฤกษ์และสิทธิ์การลา · ฉบับร่าง'],
     ['ข้อมูลการเข้างาน', 'team-attendance', 'ปฏิทินและเวลาเข้า–ออกตามสาขา'],
     ['คำขอแก้เวลาเข้า–ออกงาน', 'checkout-review', 'เพิ่มคำขอย้อนหลังและตรวจผลอนุมัติ'],
     ['ส่งออกเวลาเข้า–ออก', 'attendance-export', 'Excel รวมทุกสาขาในกลุ่มที่เลือก'],
@@ -4759,6 +4790,34 @@ function managementMenuGroups(role) {
     [label, pages.filter(([, panel]) => panel !== 'attendance-export')]);
 }
 
+async function loadCompanyNotices() {
+  const list = document.getElementById('company-notice-list');
+  list.textContent = 'กำลังโหลดประกาศ…';
+  const result = await fetch('/api/staging/company-notices',{headers:requestHeaders()});
+  if (!result.ok) throw new Error('company_notices_unavailable');
+  const {notices} = await result.json();
+  list.replaceChildren(...notices.map(({title,lines,source}) => {
+    const section = document.createElement('details');
+    const heading = document.createElement('summary');
+    heading.textContent = title;
+    section.append(heading);
+    for (const line of lines) {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = line;
+      section.append(paragraph);
+    }
+    if (source) {
+      const link = document.createElement('a');
+      link.href = source;
+      link.textContent = 'ข้อมูลอ้างอิงจากกระทรวงแรงงาน';
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      section.append(link);
+    }
+    return section;
+  }));
+}
+
 function configureOwnerViews(employee, canManageStaff, canPreviewRoster) {
   const switcher = document.getElementById('owner-view-switcher');
   switcher.hidden = employee.role !== 'OWNER' || !canManageStaff;
@@ -4910,7 +4969,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   const title = document.getElementById('hr-menu-title');
   const scope = document.getElementById('hr-menu-scope');
   const back = document.getElementById('hr-menu-back');
-  const adminPanels = ['staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'attendance-export', 'shift-admin', 'leave-review', 'staff-expenses', 'staff-advances', 'profile-review']
+  const adminPanels = ['company-notices', 'staff-directory', 'application-review', 'checkout-review', 'legacy-roster-preview', 'team-attendance', 'attendance-export', 'shift-admin', 'leave-review', 'staff-expenses', 'staff-advances', 'profile-review']
     .map(id => document.getElementById(id));
   const homeTitle = canManageStaff ? 'HR Admin Center' : 'ศูนย์พนักงาน';
   const officeExport = exportForm.querySelector('option[value="office"]');
@@ -4979,6 +5038,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
       if (panel === 'staff-directory' && !loadStaff.disabled) void loadStaffDirectory();
       if (panel === 'legacy-roster-preview') void loadLegacyRoster();
       try {
+        if (panel === 'company-notices') await loadCompanyNotices();
         if (panel === 'application-review') await loadApplicationReview();
         if (panel === 'checkout-review') await loadCheckoutReview();
       } catch {
@@ -6147,6 +6207,7 @@ export default {
       ['GET /api/staging/staff-finances', 'staff-finances'],
       ['POST /api/staging/staff-finances', 'save-staff-finances'],
       ['GET /api/staging/staff-directory', 'staff-directory'],
+      ['GET /api/staging/company-notices', 'company-notices'],
       ['GET /api/staging/staff-detail', 'staff-detail'],
       ['GET /api/staging/staff-document', 'staff-document'],
       ['GET /api/staging/legacy-employee-record', 'legacy-employee-record'],

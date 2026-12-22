@@ -346,6 +346,11 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('application-review', 'owner-token', decisionInput)).status, 200);
   assert.equal((await api(documentPath, 'owner-token')).status, 404);
   assert.equal((await api('staff-directory', 'test-token')).status, 403);
+  assert.equal((await api('company-notices','test-token')).status,403);
+  const ownerNotices = await (await api('company-notices','owner-token')).json();
+  assert.equal(ownerNotices.notices.length,3);
+  const retailNotices = await (await api('company-notices','manager-token')).json();
+  assert.deepEqual(retailNotices.notices.map(row => row.title), ['วันหยุดนักขัตฤกษ์ · หน้าร้าน ปี 2570','สิทธิ์การลา']);
   const ownerStaff = (await (await api('staff-directory', 'owner-token')).json()).employees;
   const managerStaff = (await (await api('staff-directory', 'manager-token')).json()).employees;
   assert.ok(ownerStaff.some(person => person.nickname === 'Tester' && person.payroll_group === 'office'));
