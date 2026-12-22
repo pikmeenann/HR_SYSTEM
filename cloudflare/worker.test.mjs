@@ -349,6 +349,10 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('company-notices','test-token')).status,403);
   const ownerNotices = await (await api('company-notices','owner-token')).json();
   assert.equal(ownerNotices.notices.length,3);
+  assert.deepEqual(ownerNotices.notices[0].dates.map(([date]) => date), [
+    '2027-01-01','2027-02-06','2027-02-22','2027-04-14','2027-04-15','2027-05-03','2027-06-03',
+    '2027-07-28','2027-08-12','2027-08-17','2027-12-06','2027-12-10','2027-12-31',
+  ]);
   const retailNotices = await (await api('company-notices','manager-token')).json();
   assert.deepEqual(retailNotices.notices.map(row => row.title), ['วันหยุดนักขัตฤกษ์ · หน้าร้าน ปี 2570','สิทธิ์การลา']);
   const ownerStaff = (await (await api('staff-directory', 'owner-token')).json()).employees;

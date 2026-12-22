@@ -469,23 +469,23 @@ function companyNotices(env, employee) {
   if (!canManageTestStaff(env, employee)) return response({error:'review_access_required'},403);
   const holidays = [];
   if (employee.role === 'OWNER' || employee.payroll_group === 'office') {
-    holidays.push({title:'วันหยุดนักขัตฤกษ์ · ออฟฟิศ ปี 2570', lines:[
-      '1 ม.ค. วันขึ้นปีใหม่ · 6 ก.พ. ตรุษจีน (วันเที่ยว) · 22 ก.พ. วันมาฆบูชา',
-      '14–15 เม.ย. วันสงกรานต์ · 3 พ.ค. วันหยุดชดเชยวันแรงงานแห่งชาติ',
-      '3 มิ.ย. วันเฉลิมพระชนมพรรษาสมเด็จพระนางเจ้าฯ พระบรมราชินี · 28 ก.ค. วันเฉลิมพระชนมพรรษาพระบาทสมเด็จพระเจ้าอยู่หัว',
-      '12 ส.ค. วันแม่แห่งชาติ · 17 ส.ค. วันหยุดหลังสารทจีน',
-      '6 ธ.ค. วันหยุดชดเชยวันพ่อแห่งชาติ · 10 ธ.ค. วันรัฐธรรมนูญ · 31 ธ.ค. วันสิ้นปี',
-      'ตามประกาศออฟฟิศ หากมาทำงานในวันที่ระบุ จะได้รับค่าแรง ×2',
-    ]});
+    holidays.push({title:'วันหยุดนักขัตฤกษ์ · ออฟฟิศ ปี 2570', dates:[
+      ['2027-01-01','วันขึ้นปีใหม่'], ['2027-02-06','ตรุษจีน (วันเที่ยว)'], ['2027-02-22','วันมาฆบูชา'],
+      ['2027-04-14','วันสงกรานต์'], ['2027-04-15','วันสงกรานต์'], ['2027-05-03','วันหยุดชดเชยวันแรงงานแห่งชาติ'],
+      ['2027-06-03','วันเฉลิมพระชนมพรรษาสมเด็จพระนางเจ้าฯ พระบรมราชินี'],
+      ['2027-07-28','วันเฉลิมพระชนมพรรษาพระบาทสมเด็จพระเจ้าอยู่หัว'],
+      ['2027-08-12','วันแม่แห่งชาติ'], ['2027-08-17','วันหยุดหลังสารทจีน'],
+      ['2027-12-06','วันหยุดชดเชยวันพ่อแห่งชาติ'], ['2027-12-10','วันรัฐธรรมนูญ'], ['2027-12-31','วันสิ้นปี'],
+    ],lines:['หากมาทำงานในวันที่ระบุ จะได้รับค่าแรง ×2 ตามประกาศออฟฟิศ']});
   }
   if (employee.role === 'OWNER' || employee.payroll_group === 'retail') {
     holidays.push({title:'วันหยุดนักขัตฤกษ์ · หน้าร้าน ปี 2570',lines:['รอตารางวันหยุดหน้าร้านฉบับยืนยัน']});
   }
-  return response({notices:[...holidays, {title:'สิทธิ์การลา', lines:[
-    'ลาป่วยได้เท่าที่ป่วยจริง โดยได้รับค่าจ้างไม่เกิน 30 วันทำงานต่อปี',
-    'วันหยุดพักผ่อนประจำปีขั้นต่ำ 6 วันทำงานเมื่อทำงานติดต่อกันครบ 1 ปี จำนวนวันที่บริษัทให้จริงรอยืนยัน',
-    'ลากิจธุระอันจำเป็นอย่างน้อย 3 วันทำงานต่อปี โดยได้รับค่าจ้างไม่เกิน 3 วันทำงานต่อปี',
-    'ลางานศพ ทำหรือต่อใบขับขี่ และทำบัตรประชาชน รอตรวจว่าจะใช้ลากิจหรือสวัสดิการบริษัท และกำหนดหลักฐานกับขั้นตอนแจ้งลา',
+  return response({notices:[...holidays, {title:'สิทธิ์การลา', topics:[
+    ['ลาป่วย','ลาได้เท่าที่ป่วยจริง โดยได้รับค่าจ้างไม่เกิน 30 วันทำงานต่อปี'],
+    ['ลาพักร้อน','เมื่อทำงานติดต่อกันครบ 1 ปี มีวันหยุดพักผ่อนประจำปีขั้นต่ำ 6 วันทำงาน จำนวนวันที่บริษัทให้จริงรอยืนยัน'],
+    ['ลากิจธุระอันจำเป็น','มีสิทธิลาอย่างน้อย 3 วันทำงานต่อปี โดยได้รับค่าจ้างไม่เกิน 3 วันทำงานต่อปี'],
+    ['ลางานศพ / ทำหรือต่อใบขับขี่ / ทำบัตรประชาชน','รอยืนยันว่าจะใช้ลากิจหรือสวัสดิการบริษัท รวมถึงหลักฐานและขั้นตอนแจ้งลา'],
   ], source:'https://lb.mol.go.th/en/labor-protection'}]});
 }
 
@@ -2614,6 +2614,16 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .staff-filters input, .staff-filters select { width: 100%; }
   #staff-search-filter { grid-column: 1 / -1; }
   #staff-list { list-style: none; padding: 0; margin: 0; min-width: 0; }
+  #company-notice-list { display:grid; gap:1rem; }
+  .company-notice { border:1px solid #d9e3d8; border-radius:1rem; background:#fff; overflow:hidden; }
+  .company-notice > summary { padding:1rem; font-weight:700; color:#164738; background:#eef7ee; cursor:pointer; }
+  .company-notice-body { padding:1rem; display:grid; gap:.8rem; }
+  .company-notice-body p { margin:0; line-height:1.6; }
+  .notice-dates { list-style:none; margin:0; padding:0; }
+  .notice-dates li { display:grid; grid-template-columns:minmax(7.5rem, 28%) 1fr; gap:.75rem; padding:.7rem .15rem; border-bottom:1px solid #e8eee7; align-items:start; }
+  .notice-dates time { color:#194c3b; font-weight:700; }
+  .notice-topic { padding:.75rem .85rem; border:1px solid #e6ede4; border-radius:.7rem; background:#f9fbf8; }
+  .notice-topic h3 { font-size:1rem; margin:0 0 .35rem; }
   .staff-directory-layout { display:grid; grid-template-columns:minmax(155px, 23%) minmax(0,1fr); gap: 1rem; align-items:start; }
   #staff-branch-nav { position:sticky; top:12px; max-height:75vh; overflow:auto; display:grid; gap:.25rem; padding:.35rem; }
   #staff-branch-nav button { min-height:38px; padding:.35rem .5rem; text-align:left; color:#234636; background:#f1f5e9; font-size:.86rem; }
@@ -4796,15 +4806,45 @@ async function loadCompanyNotices() {
   const result = await fetch('/api/staging/company-notices',{headers:requestHeaders()});
   if (!result.ok) throw new Error('company_notices_unavailable');
   const {notices} = await result.json();
-  list.replaceChildren(...notices.map(({title,lines,source}) => {
+  const dateLabel = new Intl.DateTimeFormat('th-TH-u-ca-buddhist-nu-latn',
+    {weekday:'short',day:'numeric',month:'short',timeZone:'Asia/Bangkok'});
+  list.replaceChildren(...notices.map(({title,lines = [],dates,topics,source}) => {
     const section = document.createElement('details');
+    section.className = 'company-notice';
     const heading = document.createElement('summary');
     heading.textContent = title;
-    section.append(heading);
+    const body = document.createElement('div');
+    body.className = 'company-notice-body';
+    section.append(heading,body);
+    if (dates) {
+      const datesList = document.createElement('ul');
+      datesList.className = 'notice-dates';
+      for (const [date,name] of dates) {
+        const row = document.createElement('li');
+        const time = document.createElement('time');
+        time.dateTime = date;
+        time.textContent = dateLabel.format(new Date(date+'T00:00:00+07:00'));
+        const label = document.createElement('span');
+        label.textContent = name;
+        row.append(time,label);
+        datesList.append(row);
+      }
+      body.append(datesList);
+    }
+    for (const [label,description] of topics ?? []) {
+      const topic = document.createElement('section');
+      topic.className = 'notice-topic';
+      const title = document.createElement('h3');
+      title.textContent = label;
+      const text = document.createElement('p');
+      text.textContent = description;
+      topic.append(title,text);
+      body.append(topic);
+    }
     for (const line of lines) {
       const paragraph = document.createElement('p');
       paragraph.textContent = line;
-      section.append(paragraph);
+      body.append(paragraph);
     }
     if (source) {
       const link = document.createElement('a');
@@ -4812,7 +4852,7 @@ async function loadCompanyNotices() {
       link.textContent = 'ข้อมูลอ้างอิงจากกระทรวงแรงงาน';
       link.target = '_blank';
       link.rel = 'noopener noreferrer';
-      section.append(link);
+      body.append(link);
     }
     return section;
   }));
