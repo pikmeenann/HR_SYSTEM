@@ -2628,8 +2628,17 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .menu-group h3 { margin: 0 0 8px; font-size: 1rem; color: #36513c; }
   .menu-group .actions { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .menu-tile { min-height:84px; overflow-wrap:anywhere; text-align: left; background: #eef6e8; border-color: #d2e4cb; color: #21482d; }
-  #staff-source-filter, .approval-role { padding:12px 15px; border-radius:16px; background:#ecf6ee; }
-  #staff-source-filter select, .approval-role select { width:100%; min-height:48px; border-radius:12px; }
+  #staff-source-filter, .approval-role { display:grid; gap:6px; padding:12px; border:1px solid #dbe9df; border-radius:16px; background:#f1f7f3; }
+  #staff-source-filter[hidden] { display:none; }
+  #staff-source-filter select, .approval-role select { display:block; width:100%; min-width:0; min-height:46px; border-radius:12px; }
+  .application-card > h3 { margin:0 0 12px; overflow-wrap:anywhere; }
+  .application-controls { display:grid; gap:12px; margin-top:16px; }
+  .application-controls .actions { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .application-controls .actions button { margin:0; }
+  .approval-role { color:#254939; font-weight:650; }
+  .approval-role select { padding:8px 10px; border:1px solid #b9cfbf; background:#fff; color:#183a2a; font:inherit; font-weight:400; }
+  .application-document { background:#edf5f0; color:#244c36; border-color:#cbded2; }
+  .application-reject { background:#fff7f5; color:#8a4137; border-color:#e9ccc6; }
   .menu-tile small { display: block; margin-top: 3px; color: #516450; font-weight: 400; }
   .menu-group:nth-child(3n+2) .menu-tile { background: #fff1dc; border-color: #f0d6b1; color: #573a23; }
   .menu-group:nth-child(3n) .menu-tile { background: #faeced; border-color: #ecd4d8; color: #5e3944; }
@@ -2676,9 +2685,12 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   #checkout-review article dl { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.4fr); gap: .6rem; }
   #checkout-review article dd { margin: 0; overflow-wrap: anywhere; }
   #checkout-demo summary { cursor: pointer; padding: .65rem 0; }
-  .staff-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .65rem; }
+  .staff-filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(9rem,100%),1fr)); gap:.65rem; }
   .staff-filters label { min-width: 0; margin: 0; }
-  .staff-filters input, .staff-filters select { width: 100%; }
+  .staff-filters input, .staff-filters select { display:block; width:100%; min-width:0; min-height:44px; padding:7px 10px;
+    border:1px solid #b9cfbf; border-radius:11px; background:#fff; color:inherit; font:inherit; }
+  #attendance-calendar-form > label, #attendance-adjustment-form > label, #staff-advances-form > label { min-width:0; }
+  #attendance-calendar-form select, #attendance-adjustment-form select { max-width:100%; }
   #staff-search-filter { grid-column: 1 / -1; }
   #staff-list { list-style: none; padding: 0; margin: 0; min-width: 0; }
   #company-notice-list { display:grid; gap:1rem; }
@@ -3471,8 +3483,11 @@ async function loadApplicationReview() {
       ['สาขา',application.label],['เบอร์โทร',application.mobile],['ที่อยู่ที่ติดต่อได้',application.contact_address],
       ['เอกสาร (บัตรประชาชน/พาสปอร์ต)',application.document_present ? '✓ มี' : '✕ ไม่มี'],
     ],true));
+    const controls = document.createElement('div');
+    controls.className = 'application-controls';
     const download = document.createElement('button');
     download.type = 'button';
+    download.className = 'application-document';
     download.textContent = 'ดาวน์โหลดเอกสารสำหรับตรวจ';
     download.onclick = async () => {
       download.disabled = true;
@@ -3496,19 +3511,22 @@ async function loadApplicationReview() {
         download.disabled = false;
       }
     };
-    if (canAssignOfficeManager && application.document_present) item.append(download);
+    if (canAssignOfficeManager && application.document_present) controls.append(download);
     const role = document.createElement('select');
     if (canAssignOfficeManager && application.branch_id === 'TEST-OFFICE') {
       role.append(new Option('พนักงานออฟฟิศ', 'STAFF'), new Option('หัวหน้าออฟฟิศ', 'OFFICE_MANAGER'));
       const roleLabel = document.createElement('label');
       roleLabel.className = 'approval-role';
       roleLabel.append('สิทธิ์หลังอนุมัติ', role);
-      item.append(roleLabel);
+      controls.append(roleLabel);
     }
+    const decisions = document.createElement('div');
+    decisions.className = 'actions';
     for (const [decision, label] of [['APPROVED', 'อนุมัติ'], ['REJECTED', 'ปฏิเสธ']]) {
       const control = document.createElement('button');
       control.type = 'button';
       control.textContent = label;
+      if (decision === 'REJECTED') control.className = 'application-reject';
       control.onclick = async () => {
         if (!window.confirm(label + 'ใบสมัครนี้?')) return;
         try {
@@ -3521,8 +3539,10 @@ async function loadApplicationReview() {
           status.textContent = 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง';
         }
       };
-      item.append(control);
+      decisions.append(control);
     }
+    controls.append(decisions);
+    item.append(controls);
     applicationList.append(item);
   }
 }
