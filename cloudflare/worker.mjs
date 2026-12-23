@@ -1083,6 +1083,15 @@ async function attendanceReportingTables(db) {
   };
 }
 
+async function addOfficeDisplayCodes(db, rows) {
+  const codes = [...new Set(rows.map(row => row.employee_code).filter(code => code.startsWith('TEST-APP-')))];
+  if (!codes.length || !await db.prepare("SELECT 1 FROM sqlite_schema WHERE name='office_staff_numbers'").first()) return rows;
+  const {results} = await db.prepare(`SELECT employee_code, printf('OFF%03d',number) AS staff_code
+    FROM office_staff_numbers WHERE employee_code IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(codes)).all();
+  const numbers = new Map(results.map(row => [row.employee_code, row.staff_code]));
+  return rows.map(row => ({...row, staff_code:numbers.get(row.employee_code) ?? null}));
+}
+
 async function attendanceAdjustments(request, env, viewer, subject, operation) {
   const db = env.HR_DB;
   const canReview = canManageTestStaff(env, viewer);
@@ -1131,7 +1140,8 @@ async function attendanceAdjustments(request, env, viewer, subject, operation) {
         targets.push(...legacy);
       }
     }
-    return response({ requests: requests.map(row => ({ ...row,
+    const numbered = await addOfficeDisplayCodes(db, requests);
+    return response({ requests: numbered.map(row => ({ ...row,
       requested_by: owner || row.requested_by === viewer.employee_code ? row.requested_by : undefined,
       reviewed_by: owner ? row.reviewed_by : undefined, canReview: canReview && row.employee_code !== viewer.employee_code &&
       (row.source !== 'legacy' || canUseLegacy) && (owner || (row.payroll_group === viewer.payroll_group && row.requested_by !== viewer.employee_code)) })),
@@ -2240,7 +2250,7 @@ async function reviewCheckout(request, env, viewer, list) {
       "LEFT JOIN employee_applications p ON e.employee_code = 'TEST-APP-' || p.application_id " +
       "WHERE (?='all' OR (e.payroll_group=? AND e.role='STAFF')) ORDER BY r.requested_at DESC LIMIT 100"
     ).bind(managementScope(viewer),viewer.payroll_group).all();
-    return response({ requests: results });
+    return response({ requests: await addOfficeDisplayCodes(db, results) });
   }
   const data = await request.json().catch(() => null);
   if (typeof data?.id !== 'string' || !['APPROVED', 'REJECTED'].includes(data.decision)) {
@@ -2937,8 +2947,8 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     </details>
     <p id="checkout-review-status" role="status"></p>
     <div id="review-list"></div>
-        <details class="company-notice"><summary>ประวัติคำขอ</summary><div id="checkout-history-list" class="company-notice-body"></div></details>
-</section>
+    <details class="company-notice"><summary>ประวัติคำขอ</summary><div id="checkout-history-list" class="company-notice-body"></div></details>
+  </section>
   <div id="my-profile" hidden>
   <section class="card profile-intro">
     <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2><p>🎄 เก็บข้อมูลของเราให้เป็นปัจจุบัน</p>
@@ -5891,7 +5901,7 @@ function checkoutRequestCard(row, decide) {
   card.className = 'card';
   const name = row.nickname || [row.first_name, row.last_name].filter(Boolean).join(' ') || row.employee_code;
   const title = document.createElement('h3');
-  const code = row.employee_code.startsWith('TEST-APP-') ? '' : row.employee_code;
+  const code = row.staff_code || (row.employee_code.startsWith('TEST-APP-') ? '' : row.employee_code);
   title.textContent = [name.startsWith('TEST-APP-') ? 'พนักงาน' : name, code !== name ? code : ''].filter(Boolean).join(' · ');
   const states = { PENDING: 'รอตรวจ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว' };
   const correction = Boolean(row.adjustment_id);
