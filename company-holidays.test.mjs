@@ -18,6 +18,8 @@ test('verified work on a company holiday or office Sunday has a 2x multiplier', 
 });
 
 test('an absent calendar or invalid date cannot affect payroll silently', () => {
-  assert.throws(() => workedDayMultiplier('retail', '2027-01-01'), /missing/);
+  assert.equal(workedDayMultiplier('retail', '2027-01-01'), 2);
+  assert.equal(workedDayMultiplier('retail', '2027-02-06'), 1);
+  assert.throws(() => workedDayMultiplier('retail', '2028-01-01'), /missing/);
   assert.throws(() => workedDayMultiplier('office', '2027-02-29'), /Invalid/);
 });

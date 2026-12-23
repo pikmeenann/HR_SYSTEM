@@ -503,6 +503,10 @@ const branchPayroll = expression => "CASE WHEN " + expression + " IN ('HQ','OFFI
 const legacyStaffOnly = alias => `upper(trim(${alias}.role))='STAFF' AND NOT EXISTS (
   SELECT 1 FROM employees private_account
   WHERE private_account.line_user_id=${alias}.line_uid AND private_account.role IN ('OWNER','MANAGER'))`;
+const legacyOwnerVisibility = alias => `((COALESCE(upper(trim(${alias}.role)),'')<>'OWNER' AND NOT EXISTS (
+  SELECT 1 FROM employees e WHERE e.line_user_id=${alias}.line_uid AND e.role='OWNER'
+)) OR ${alias}.line_uid=?)`;
+
 const legacyOrdinaryEmployee = expression => `EXISTS (SELECT 1 FROM legacy_archive_Employee_Master m
   WHERE m.employee_code=${expression} AND ${legacyStaffOnly('m')})`;
 
@@ -672,7 +676,17 @@ async function monthlyShifts(request, env, reviewer, operation, subject) {
     const { results: shifts } = await db.prepare(`SELECT shift_id, work_date, branch_id, kind, starts_at, ends_at, break_minutes
       FROM ${table} WHERE employee_code=? AND work_date BETWEEN ? AND ? ORDER BY work_date, starts_at`)
       .bind(employeeCode, startDate, endDate).all();
-    return response({ startDate, endDate, shifts });
+    const days = [];
+    for (let stamp = Date.parse(startDate); stamp <= Date.parse(endDate); stamp += 86400000) {
+      const date = new Date(stamp).toISOString().slice(0, 10);
+      let holiday = false;
+      try { holiday = isCompanyHoliday(target.payroll_group, date); } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+      const officeWorkday = target.payroll_group === 'office' && !holiday && new Date(stamp).getUTCDay() !== 0;
+      days.push({date, holiday, officeWorkday});
+    }
+    return response({ startDate, endDate, shifts, days });
   }
   const allowed = await db.prepare(`SELECT DISTINCT b.branch_id FROM branches b
     JOIN registration_options o ON o.branch_id=b.branch_id AND o.active=1
@@ -1211,8 +1225,9 @@ async function legacyEmployeeRecord(request, env, viewer, subject) {
   ).first();
   if (!archive) return response({ error: 'archive_unavailable' }, 404);
   const employee = await db.prepare(
-    'SELECT 1 AS found FROM legacy_archive_Employee_Master WHERE employee_code = ?'
-  ).bind(code).first();
+    `SELECT 1 AS found FROM legacy_archive_Employee_Master m WHERE m.employee_code=?
+      AND ${legacyOwnerVisibility('m')}`
+  ).bind(code, subject).first();
   if (!employee) return response({ error: 'employee_not_found' }, 404);
   const queries = [
     ['ข้อมูลการจ้าง', `SELECT position AS ตำแหน่ง, employee_type AS ประเภทพนักงาน, start_date AS วันเริ่มงาน,
@@ -1254,6 +1269,9 @@ async function legacyAttendanceHistory(request, env, viewer, subject) {
     return response({ error: 'invalid_legacy_history' }, 400);
   }
   const db = env.HR_DB;
+  const visible = await db.prepare(`SELECT 1 FROM legacy_archive_Employee_Master m
+    WHERE m.employee_code=? AND ${legacyOwnerVisibility('m')}`).bind(code, subject).first();
+  if (!visible) return response({ error: 'employee_not_found' }, 404);
   const tables = await attendanceReportingTables(db);
   const historyCorrections = tables.ready
     ? `WITH corrections AS MATERIALIZED (
@@ -1519,8 +1537,8 @@ async function staffDetail(request, env, viewer, operation, subject) {
       EXISTS(SELECT 1 FROM legacy_archive_Employee_Documents d WHERE d.employee_code=m.employee_code
         AND (nullif(trim(d.file_name),'') IS NOT NULL OR upper(trim(d.doc_status)) IN ('UPLOADED','VERIFIED'))) AS document_present
       FROM legacy_archive_Employee_Master m JOIN legacy_roster_preview p ON p.employee_code=m.employee_code
-      WHERE m.employee_code=? AND (?=1 OR (${branchPayroll('p.branch_code')}=? AND ${legacyStaffOnly('m')}))`)
-      .bind(code,Number(owner),viewer.payroll_group).first();
+      WHERE m.employee_code=? AND ${legacyOwnerVisibility('m')} AND (?=1 OR (${branchPayroll('p.branch_code')}=? AND ${legacyStaffOnly('m')}))`)
+      .bind(code,subject,Number(owner),viewer.payroll_group).first();
     return row ? response({profile:owner ? row : staffContactSummary(row),canOpenDocument:false}) : response({error:'employee_not_found'},404);
   }
   if (!code.startsWith('TEST-')) return response({error:'invalid_employee_code'},400);
@@ -1589,7 +1607,7 @@ async function staffFinances(request, env, viewer, subject, operation) {
     .filter(person => person.group);
   const legacyAllowed = await canReadLegacyTeam(env, viewer, subject);
   const owner = viewer.role === 'OWNER';
-  const periods = ['office','retail'].filter(group => owner || group === viewer.payroll_group).map(group => payrollWindow(group, date));
+  const periods = owner || viewer.payroll_group === 'retail' ? [payrollWindow('retail', date)] : [];
   if (!saving) {
     const totals = [];
     for (const period of periods) {
@@ -1599,7 +1617,15 @@ async function staffFinances(request, env, viewer, subject, operation) {
           GROUP BY source`).bind(period.group, period.startDate, period.endDate, Number(legacyAllowed)).all()).results : [];
       totals.push({...period, sums});
     }
-    return response({ available, today, people, totals });
+    const balances = available && type !== 'advance' ? (await db.prepare(
+      "SELECT source, employee_code, sum(amount_satang) AS amount_satang FROM staff_finances WHERE entry_type='expense'" +
+      " AND ? IN ('all',payroll_group) AND (source='staging' OR ?=1)" +
+      " AND work_date<=? AND work_date>=date(?,'-1 year') AND date(work_date,'+1 year')>?" +
+      " GROUP BY source, employee_code"
+    ).bind(managementScope(viewer), Number(legacyAllowed), today, today, today).all()).results : [];
+    const visible = new Set(people.map(person => person.source + ':' + person.employee_code));
+    return response({ available, today, people, totals,
+      balances: balances.filter(row => visible.has(row.source + ':' + row.employee_code)) });
   }
   const note = typeof data.note === 'string' ? data.note.trim() : '';
   if (note.length > 500 || (type === 'expense' &&
@@ -1615,7 +1641,8 @@ async function staffFinances(request, env, viewer, subject, operation) {
     const person = targets.get(key);
     const amountParts = typeof amount === 'string' && /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(amount);
     const satang = amountParts && Number(amountParts[1]) * 100 + Number((amountParts[2] ?? '').padEnd(2, '0'));
-    if (!person || seen.has(key) || !satang || satang > 1000000000) return response({ error:'invalid_finance_entry' }, 400);
+    if (!person || (type === 'advance' && (person.payroll_group !== 'retail' || date.slice(8) !== '16')) ||
+      seen.has(key) || !satang || satang > 1000000000) return response({ error:'invalid_finance_entry' }, 400);
     seen.add(key);
     rows.push({ id:crypto.randomUUID(), source, employeeCode, group:person.payroll_group, branch:person.branch_id, satang });
   }
@@ -2571,7 +2598,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .checkout { background: #ffe0a7; color: #55351d; border-color: #f3ce90; }
   .menu-group { margin-top: 16px; }
   .menu-group h3 { margin: 0 0 8px; font-size: 1rem; color: #36513c; }
-  .menu-tile { min-height: 60px; text-align: left; background: #eef6e8; border-color: #d2e4cb; color: #21482d; }
+  .menu-group .actions { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .menu-tile { min-height:84px; overflow-wrap:anywhere; text-align: left; background: #eef6e8; border-color: #d2e4cb; color: #21482d; }
+  #staff-source-filter, .approval-role { padding:12px 15px; border-radius:16px; background:#ecf6ee; }
+  #staff-source-filter select, .approval-role select { width:100%; min-height:48px; border-radius:12px; }
   .menu-tile small { display: block; margin-top: 3px; color: #516450; font-weight: 400; }
   .menu-group:nth-child(3n+2) .menu-tile { background: #fff1dc; border-color: #f0d6b1; color: #573a23; }
   .menu-group:nth-child(3n) .menu-tile { background: #faeced; border-color: #ecd4d8; color: #5e3944; }
@@ -2659,17 +2689,25 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .staff-archive section { border-top: 1px solid #e5e6de; padding: .6rem 0; }
   .advance-person { display:grid; grid-template-columns:minmax(0, 1fr) 7rem; gap:.7rem; align-items:center;
     border-bottom:1px solid #e2e7de; padding:.35rem 0; overflow-wrap:anywhere; }
-  .advance-person input { min-width:0; width:100%; }
+  .advance-person input[type="number"] { min-width:0; width:100%; }
+  .advance-person input[type="checkbox"] { width:1.2rem; height:1.2rem; accent-color:#356e51; }
+  #advance-draft-totals { padding:14px; background:#edf6e9; border-radius:14px; font-weight:700; }
   .admin-table-scroll { overflow-x: auto; margin: .65rem 0; }
   .admin-table { width: 100%; min-width: 22rem; border-collapse: collapse; font-size: .86rem; }
   .admin-table th, .admin-table td { padding: .4rem; text-align: start; border-bottom: 1px solid #dce6df; }
   .admin-table thead th { background: #edf4ee; white-space: nowrap; }
   .admin-table input, .admin-table select { margin: 0; min-width: 4rem; }
   .admin-table input[type="checkbox"] { width: auto; min-width: 0; }
-  #shift-month-table th:nth-child(2) { white-space: nowrap; }
-  #shift-month-table input[type="time"] { width: 7rem; }
-  #shift-month-table [data-changed] { background: #f1f8ee; }
-  #shift-month-table [data-weekend] th { background: #f6f3e9; }
+  .shift-calendar { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:4px; margin:14px 0; }
+  .shift-calendar > span { text-align:center; font-size:.78rem; }
+  .shift-date { min-width:0; min-height:66px; padding:5px 1px; color:#254939; border-color:#d8e9e1; background:#edf7f2; font-size:.8rem; }
+  .shift-date small { display:block; font-weight:400; font-size:.7rem; }
+  .shift-date[data-weekend] { background:#fff1dc; border-color:#efdabb; }
+  .shift-date[data-holiday] { background:#fce5ee; border-color:#efc2d4; }
+  .shift-date[data-off]:not([data-holiday]) { background:#eeedf7; border-color:#d8d3ea; }
+  .shift-date[aria-pressed="true"] { outline:2px solid #368269; outline-offset:-2px; }
+  .shift-date[data-changed] { box-shadow:inset 0 -4px #72a879; }
+  .shift-day-editor { background:#f5f9f6; border-radius:16px; padding:14px; margin-bottom:14px; }
   .leave-review-details { margin: .4rem 0; }
   .leave-review-details p { margin: .35rem 0; }
   .staff-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
@@ -2858,7 +2896,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <h2>👥 รายชื่อพนักงาน</h2>
     <div class="staff-filters" id="staff-filters" hidden>
     <label id="staff-search-filter">ค้นหาพนักงาน <input id="staff-search" type="search" placeholder="ชื่อ ชื่อเล่น หรือรหัสพนักงาน"></label>
-    <label id="staff-source-filter" hidden>ชุดข้อมูล <select id="staff-source">
+    <label id="staff-source-filter" hidden>แหล่งรายชื่อ <select id="staff-source">
       <option value="legacy">รายชื่อเดิม</option>
       <option value="staging">บัญชี HR for All</option>
     </select></label>
@@ -2899,12 +2937,8 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     </details>
     <p id="checkout-review-status" role="status"></p>
     <div id="review-list"></div>
-    <details id="checkout-demo">
-      <summary>ลองดูตัวอย่างคำขอ</summary>
-      <p>ข้อมูลสมมติ กดทดลองได้โดยไม่มีผลกับเวลางาน</p>
-      <div id="checkout-demo-card"></div>
-    </details>
-  </section>
+        <details class="company-notice"><summary>ประวัติคำขอ</summary><div id="checkout-history-list" class="company-notice-body"></div></details>
+</section>
   <div id="my-profile" hidden>
   <section class="card profile-intro">
     <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2><p>🎄 เก็บข้อมูลของเราให้เป็นปัจจุบัน</p>
@@ -2985,15 +3019,16 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   </section>
   <section class="card" id="leave-review" hidden>
     <h2>อนุมัติใบลา</h2>
-    <button id="leave-review-demo" type="button">ลองดูตัวอย่างใบลา</button>
+
     <p id="leave-review-status" role="status"></p>
-    <div id="leave-demo-result" role="status" hidden></div>
+
     <div id="leave-queue"></div>
   </section>
   <section class="card" id="shift-admin" hidden>
     <h2>จัดตารางงานตามงวด</h2>
     <form id="shift-admin-form">
       <div class="field-grid">
+        <label>สาขา <select name="shiftBranch" required></select></label>
         <label>พนักงาน <select name="employeeCode" required></select></label>
         <label>เดือนปิดรอบ <input name="month" type="month" required></label>
       </div>
@@ -3001,15 +3036,12 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     </form>
     <div id="shift-month-editor" hidden>
       <p id="shift-period-label"></p>
-      <div class="field-grid">
+      <div class="field-grid" id="shift-copy-controls">
         <label>แบบกะที่จะคัดลอก <select id="shift-copy-from"></select></label>
         <button id="shift-copy-apply" type="button">ใช้กับวันที่ติ๊กไว้</button>
       </div>
-      <p>แก้เวลาได้ทีละวัน หรือเลือกหลายวันแล้วคัดลอกกะพร้อมกัน เวลาสิ้นสุดที่น้อยกว่าเวลาเริ่มจะนับเป็นวันถัดไป</p>
-      <div class="admin-table-scroll"><table id="shift-month-table" class="admin-table">
-        <thead><tr><th scope="col">เลือก</th><th scope="col">วันที่</th><th scope="col">ประเภท</th><th scope="col">สาขา</th>
-        <th scope="col">เวลาเข้า</th><th scope="col">เวลาออก</th><th scope="col">พัก (นาที)</th></tr></thead><tbody id="shift-month-rows"></tbody>
-      </table></div>
+            <div id="shift-month-rows" class="shift-calendar"></div>
+      <section id="shift-day-editor" class="shift-day-editor" hidden></section>
       <button id="shift-save-month" type="button" disabled>บันทึกและประกาศ</button>
     </div>
     <p id="shift-admin-status" role="status"></p>
@@ -3025,22 +3057,23 @@ function liffPage(env, previewPage = null, previewBranches = []) {
           <option value="medical">ค่าตรวจสุขภาพ</option><option value="uniform">ค่ายูนิฟอร์ม</option><option value="other">อื่น ๆ</option>
         </select></label>
         <label id="staff-expenses-note" hidden>ระบุรายการ <input name="note" maxlength="500"></label>
-        <label>วันที่ <input name="date" type="date" required><output></output></label>
+        <label>วันที่ซื้อหรือจ่าย <input name="date" type="date" required><output></output></label>
         <label>ยอด (บาท) <input name="amount" type="number" min="0.01" step="0.01" required></label>
       </div>
       <button type="submit">บันทึกรายการหัก</button>
     </form>
+    <p id="expense-balance"></p>
     <p id="staff-expenses-status" role="status"></p>
   </section>
   <section class="card" id="staff-advances" hidden>
     <h2>เบิกเงินล่วงหน้า</h2>
     <form id="staff-advances-form">
-      <label>วันที่เบิก <input name="date" type="date" required><output></output></label>
+      <label>เดือนที่เบิก (วันที่ 16 ของทุกเดือน) <input name="date" type="month" required></label>
       <label id="staff-finances-source" hidden>ชุดรายชื่อ <select name="source">
         <option value="legacy">รายชื่อเดิม</option><option value="staging">บัญชี HR for All</option></select></label>
       <div id="advance-period-totals"></div>
-      <p id="advance-draft-totals" role="status"></p>
       <div id="advance-rows"></div>
+      <p id="advance-draft-totals" role="status"></p>
       <button type="submit">บันทึกยอดเบิกพร้อมกัน</button>
     </form>
     <p id="staff-advances-status" role="status"></p>
@@ -3060,7 +3093,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
       <label id="attendance-branch-field">สาขา <select name="branch"></select></label>
       <label>พนักงาน <select name="employee"><option value="">ทุกคน</option></select></label>
       <label id="attendance-month">เดือนปิดรอบ <input type="month" name="month"></label>
-      <label id="attendance-legacy-period" hidden>รอบจากระบบเดิม <select name="legacyMonth"></select></label>
+      <label id="attendance-legacy-period" hidden>เดือนปิดรอบ <select name="legacyMonth"></select></label>
       <button type="submit">ดูปฏิทินตามรอบ</button>
     </form>
     <p id="attendance-calendar-period"></p>
@@ -3432,6 +3465,7 @@ async function loadApplicationReview() {
     if (canAssignOfficeManager && application.branch_id === 'TEST-OFFICE') {
       role.append(new Option('พนักงานออฟฟิศ', 'STAFF'), new Option('หัวหน้าออฟฟิศ', 'OFFICE_MANAGER'));
       const roleLabel = document.createElement('label');
+      roleLabel.className = 'approval-role';
       roleLabel.append('สิทธิ์หลังอนุมัติ', role);
       item.append(roleLabel);
     }
@@ -3957,7 +3991,7 @@ function leaveReviewDetails(row, currentYear) {
     const caption = table.createCaption();
     caption.textContent = 'สิทธิ์ลาปี ' + year + (year === currentYear ? ' (ปีนี้)' : '');
     const header = table.createTHead().insertRow();
-    for (const text of ['ประเภท', 'อนุมัติแล้ว', 'สิทธิ์ทั้งหมด', 'คงเหลือ']) {
+    for (const text of ['ประเภท', 'สิทธิ์ทั้งหมด', 'ใช้สิทธิ์แล้ว', 'ขออนุมัติ', 'คงเหลือสิทธิ์']) {
       const cell = document.createElement('th');
       cell.scope = 'col';
       cell.textContent = text;
@@ -3967,8 +4001,12 @@ function leaveReviewDetails(row, currentYear) {
     for (const item of row.usage.filter(item => item.year === year)) {
       const line = tbody.insertRow();
       if (item.leave_type === row.leave_type) line.style.fontWeight = '700';
-      for (const text of [leaveTypes[item.leave_type], item.used_days + ' วัน',
+      const requested = item.leave_type === row.leave_type ? Math.max(0,
+        Math.round((Math.min(Date.parse(row.end_date), Date.parse(year + '-12-31')) -
+          Math.max(Date.parse(row.start_date), Date.parse(year + '-01-01'))) / 86400000) + 1) : 0;
+      for (const text of [leaveTypes[item.leave_type],
         item.granted_days == null ? 'ยังไม่ตั้ง' : item.granted_days + ' วัน',
+        item.used_days + ' วัน', requested ? requested + ' วัน' : '—',
         item.granted_days == null ? '—' : (item.granted_days - item.used_days) + ' วัน']) {
         line.insertCell().textContent = text;
       }
@@ -3980,33 +4018,6 @@ function leaveReviewDetails(row, currentYear) {
   }
   return section;
 }
-
-document.getElementById('leave-review-demo').addEventListener('click', () => {
-  const preview = document.getElementById('leave-demo-result');
-  if (!preview.hidden) {
-    preview.hidden = true;
-    return;
-  }
-  const year = Number(thaiDate.formatToParts(new Date()).find(part => part.type === 'year').value);
-  const row = { first_name: 'พนักงานตัวอย่าง', employee_code: 'DEMO', branch_name: 'พิคมี ชิดลม',
-    leave_type: 'VACATION', start_date: year + '-12-14', end_date: year + '-12-15', reason: 'ธุระครอบครัว',
-    usage: [{year, leave_type:'SICK', used_days:2, granted_days:30},
-      {year, leave_type:'VACATION', used_days:3, granted_days:8}, {year, leave_type:'OTHER', used_days:0, granted_days:null}] };
-  const card = document.createElement('article');
-  card.className = 'card';
-  const note = document.createElement('p');
-  note.textContent = 'ตัวอย่างใบลาพักร้อน 2 วัน · ทดลองตัดสินใจได้โดยไม่บันทึก';
-  card.append(note, leaveReviewDetails(row, year));
-  for (const decision of ['อนุมัติ', 'ปฏิเสธ']) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = decision + 'ตัวอย่าง';
-    button.onclick = () => { note.textContent = 'ตัวอย่าง: ' + decision + 'แล้ว (ไม่ได้บันทึก)'; };
-    card.append(button);
-  }
-  preview.replaceChildren(card);
-  preview.hidden = false;
-});
 
 async function loadLeave(isReview) {
   const status = document.getElementById(isReview ? 'leave-review-status' : 'leave-status');
@@ -4126,15 +4137,16 @@ function refreshExpensePeople(resetBranch = false) {
 }
 function advanceDraft() {
   const rows = Array.from(document.querySelectorAll('#advance-rows input[data-employee-code]'));
-  const filled = rows.filter(input => input.value && input.valueAsNumber > 0);
-  const total = filled.reduce((sum, input) => sum + Math.round(input.valueAsNumber * 100), 0);
-  document.getElementById('advance-draft-totals').textContent = 'ยอดที่กำลังกรอก ' + filled.length + ' คน · ' + baht.format(total / 100) + ' บาท';
+  const filled = rows.filter(input => !input.disabled);
+  const valid = filled.filter(input => input.valueAsNumber > 0 && input.validity.valid);
+  const total = valid.reduce((sum, input) => sum + Math.round(input.valueAsNumber * 100), 0);
+  document.getElementById('advance-draft-totals').textContent = 'ยอดที่กำลังกรอก ' + valid.length + ' คน · ' + baht.format(total / 100) + ' บาท';
   return filled;
 }
 function renderAdvanceRows() {
   const source = staffAdvanceForm.elements.source.value;
   const branches = new Map();
-  for (const person of financeRoster.filter(person => person.source === source)) {
+  for (const person of financeRoster.filter(person => person.source === source && person.payroll_group === 'retail')) {
     if (!branches.has(person.branch_id)) branches.set(person.branch_id, { name:person.branch_name, people:[] });
     branches.get(person.branch_id).people.push(person);
   }
@@ -4146,7 +4158,7 @@ function renderAdvanceRows() {
     title.textContent = name;
     card.append(title);
     for (const person of people) {
-      const label = document.createElement('label');
+      const label = document.createElement('div');
       label.className = 'advance-person';
       const input = document.createElement('input');
       input.type = 'number';
@@ -4155,9 +4167,22 @@ function renderAdvanceRows() {
       input.placeholder = '0.00';
       input.inputMode = 'decimal';
       input.dataset.employeeCode = person.employee_code;
+      input.setAttribute("aria-label", "ยอดเบิกของ " + financePersonName(person));
+      input.disabled = true;
+      input.required = true;
+      const selected = document.createElement("input");
+      selected.type = "checkbox";
+      selected.setAttribute("aria-label", "เลือก " + financePersonName(person));
+      selected.onchange = () => {
+        input.disabled = !selected.checked;
+        advanceDraft();
+      };
       input.dataset.source = person.source;
       input.addEventListener('input', advanceDraft);
-      label.append(financePersonName(person), input);
+      const name = document.createElement("label");
+      name.className = "inline-check";
+      name.append(selected, financePersonName(person));
+      label.append(name, input);
       card.append(label);
     }
     cards.push(card);
@@ -4177,22 +4202,31 @@ function renderAdvanceTotals(totals) {
   document.getElementById('advance-period-totals').replaceChildren(...rows);
 }
 let advancePeriods = [];
+let expenseBalances = new Map();
+function renderExpenseBalance() {
+  const selected = staffExpenseForm.elements.employee.value;
+  const total = expenseBalances.get(selected) ?? 0;
+  document.getElementById('expense-balance').textContent = selected ?
+    'ยอดรายการหักที่ยังไม่ครบ 1 ปี · ' + baht.format(total / 100) + ' บาท' : '';
+}
 async function loadStaffFinances(panel, keepDraft = false) {
   const isAdvance = panel === 'staff-advances';
   const form = isAdvance ? staffAdvanceForm : staffExpenseForm;
   const status = document.getElementById(panel + '-status');
   form.querySelector('button[type="submit"]').disabled = true;
   try {
-    const date = keepDraft ? form.elements.date.value : '';
-    const result = await fetch('/api/staging/staff-finances' + (date ? '?date=' + encodeURIComponent(date) : ''),
-      {headers:requestHeaders()});
+    const selected = keepDraft ? form.elements.date.value : '';
+    const date = selected && isAdvance ? selected + '-16' : selected;
+    const query = new URLSearchParams({type:isAdvance ? 'advance' : 'expense'});
+    if (date) query.set('date', date);
+    const result = await fetch('/api/staging/staff-finances?' + query, {headers:requestHeaders()});
     if (!result.ok) throw new Error();
     const data = await result.json();
     financeReady = data.available;
-    form.elements.date.value = date || data.today;
+    form.elements.date.value = isAdvance ? (date || data.today).slice(0,7) : date || data.today;
     financeRoster = data.people;
     if (isAdvance) {
-      const hasLegacy = financeRoster.some(person => person.source === 'legacy');
+      const hasLegacy = financeRoster.some(person => person.source === 'legacy' && person.payroll_group === 'retail');
       document.getElementById('staff-finances-source').hidden = !hasLegacy;
       if (!keepDraft) {
         form.elements.source.value = hasLegacy ? 'legacy' : 'staging';
@@ -4201,9 +4235,22 @@ async function loadStaffFinances(panel, keepDraft = false) {
       advancePeriods = data.totals;
       renderAdvanceTotals(financeReady ? advancePeriods : []);
     } else {
+      const group = form.elements.group.value;
+      const branch = form.elements.branch.value;
+      const employee = form.elements.employee.value;
       financeOptions(form.elements.group, 'เลือกกลุ่ม', [...new Set(financeRoster.map(person => person.group))]
         .map(group => [group, financeLabels[group]]));
+      expenseBalances = new Map(data.balances.map(row => [row.source + ':' + row.employee_code, row.amount_satang]));
+      if (group && [...form.elements.group.options].some(option => option.value === group)) form.elements.group.value = group;
       refreshExpensePeople(true);
+      if (branch && [...form.elements.branch.options].some(option => option.value === branch)) {
+        form.elements.branch.value = branch;
+        refreshExpensePeople();
+      }
+      if (employee && [...form.elements.employee.options].some(option => option.value === employee)) {
+        form.elements.employee.value = employee;
+      }
+      renderExpenseBalance();
     }
     status.textContent = financeReady ? '' : 'ดูแบบฟอร์มได้ การบันทึกจะเปิดเมื่อฐานข้อมูลพร้อม';
     form.querySelector('button[type="submit"]').disabled = !financeReady;
@@ -4214,6 +4261,7 @@ async function loadStaffFinances(panel, keepDraft = false) {
 staffExpenseForm.addEventListener('change', event => {
   const {group, branch, category, note} = staffExpenseForm.elements;
   if (event.target === group || event.target === branch) refreshExpensePeople(event.target === group);
+  renderExpenseBalance();
   if (event.target === category) {
     document.getElementById('staff-expenses-note').hidden = category.value !== 'other';
     note.required = category.value === 'other';
@@ -4247,7 +4295,8 @@ async function saveStaffFinance(form, panel, body) {
       renderAdvanceRows();
       await loadStaffFinances(panel, true);
     } else {
-      form.elements.amount.value = '';
+            await loadStaffFinances(panel, true);
+form.elements.amount.value = '';
       form.elements.note.value = '';
     }
     status.textContent = 'บันทึกแล้ว ' + body.entries.length + ' รายการ';
@@ -4267,7 +4316,7 @@ staffExpenseForm.addEventListener('submit', event => {
 });
 staffAdvanceForm.addEventListener('submit', event => {
   event.preventDefault();
-  const date = staffAdvanceForm.elements.date.value;
+  const date = staffAdvanceForm.elements.date.value + '-16';
   const entries = advanceDraft().map(input => ({source:input.dataset.source, employeeCode:input.dataset.employeeCode, amount:input.value}));
   if (!entries.length) {
     document.getElementById('staff-advances-status').textContent = 'กรอกยอดเบิกอย่างน้อยหนึ่งคน';
@@ -4296,6 +4345,10 @@ function updateShiftGrid() {
   for (const row of shiftRows) {
     if (!row.fields) continue;
     const kind = row.fields[0].value;
+    row.off.checked = kind === 'off';
+    row.element.toggleAttribute('data-off', row.off.checked);
+    row.state.textContent = row.element.hasAttribute('data-holiday') ? 'นักขัตฯ' :
+      kind === 'off' ? 'หยุด' : kind === 'shift' ? 'มีกะ' : '—';
     row.fields[1].disabled = kind === 'clear';
     for (const field of row.fields.slice(2)) field.disabled = kind !== 'shift';
     const value = shiftRowValue(row);
@@ -4317,32 +4370,61 @@ function updateShiftGrid() {
 function renderMonthlyShifts(data, employee) {
   const branches = shiftBranches.filter(item => (item.branch_id === 'TEST-OFFICE') === (employee.payroll_group === 'office'));
   shiftRows = [];
-  for (let day = Date.parse(data.startDate); day <= Date.parse(data.endDate); day += 86400000) {
-    const date = new Date(day).toISOString().slice(0, 10);
+  const editor = document.getElementById('shift-day-editor');
+  const office = employee.payroll_group === 'office';
+  editor.hidden = true;
+  editor.replaceChildren();
+  document.getElementById('shift-copy-controls').hidden = office;
+  shiftSave.hidden = office;
+  for (const {date, holiday, officeWorkday} of data.days) {
     const saved = data.shifts.filter(shift => shift.work_date === date);
-    const element = document.createElement('tr');
+    const element = document.createElement('button');
+    element.type = 'button';
+    element.className = 'shift-date';
+    element.setAttribute('aria-label', formatThaiDate(date) + (holiday ? ' วันหยุดนักขัตฤกษ์' : ''));
+    element.setAttribute('aria-pressed', 'false');
+    const weekday = new Date(date).getUTCDay();
+    element.toggleAttribute('data-weekend', weekday === 0 || weekday === 6);
+    element.toggleAttribute('data-holiday', holiday);
+    const state = document.createElement('small');
+    state.textContent = holiday ? 'นักขัตฯ' : office ? (officeWorkday ? 'ทำงาน' : 'หยุด') : '—';
+    element.append(String(Number(date.slice(8))), state);
     const selected = document.createElement('input');
     selected.type = 'checkbox';
-    selected.setAttribute('aria-label', 'เลือก ' + formatThaiDate(date));
-    element.insertCell().append(selected);
-    const heading = document.createElement('th');
-    heading.scope = 'row';
-    heading.textContent = formatThaiDate(date);
-    element.append(heading);
-    if ([0,6].includes(new Date(day).getUTCDay())) element.dataset.weekend = '';
-    const row = { date, id:saved[0]?.shift_id ?? null, element, selected };
+    const row = { date, id:saved[0]?.shift_id ?? null, element, selected, state };
     shiftRows.push(row);
-    if (saved.length > 1) {
-      selected.disabled = true;
-      const cell = element.insertCell();
-      cell.colSpan = 5;
-      cell.textContent = 'มีหลายกะในวันเดียว: ' + saved.map(shift => shiftClock.format(shift.starts_at * 1000) +
-        '–' + shiftClock.format(shift.ends_at * 1000)).join(' / ');
+    const heading = document.createElement('h3');
+    heading.textContent = formatThaiDate(date) + (holiday ? ' · วันหยุดนักขัตฤกษ์' : '');
+    const controls = document.createElement('div');
+    controls.className = 'field-grid';
+    element.onclick = () => {
+      for (const item of shiftRows) item.element.setAttribute('aria-pressed', String(item === row));
+      editor.replaceChildren(heading, controls);
+      editor.hidden = false;
+    };
+    if (office || saved.length > 1) {
+      controls.textContent = saved.length ? saved.map(shift => shift.kind === 'off' ? 'วันหยุด' :
+        shiftClock.format(shift.starts_at * 1000) + '–' + shiftClock.format(shift.ends_at * 1000)).join(' / ') :
+        officeWorkday ? '07:30–16:30 · พัก 60 นาที' : 'วันหยุด';
+      if (saved.length) state.textContent = saved.every(shift => shift.kind === 'off') ? 'หยุด' : 'มีกะ';
       continue;
+    }
+    const off = document.createElement('input');
+    off.type = 'checkbox';
+    row.off = off;
+    for (const [control, caption] of [[off, 'วันหยุด'], [selected, 'เลือกเพื่อคัดลอกกะ']]) {
+      const label = document.createElement('label');
+      label.className = 'inline-check';
+      label.append(control, caption);
+      controls.append(label);
     }
     const kind = document.createElement('select');
     kind.append(new Option('ยังไม่จัด', 'clear'), new Option('กะทำงาน', 'shift'), new Option('วันหยุด', 'off'));
     kind.value = saved[0]?.kind ?? 'clear';
+    off.onchange = () => {
+      kind.value = off.checked ? 'off' : row.fields[2].value && row.fields[3].value ? 'shift' : 'clear';
+      updateShiftGrid();
+    };
     const branch = document.createElement('select');
     branch.append(...branches.map(item => new Option(item.name, item.branch_id)));
     branch.value = saved[0]?.branch_id ?? employee.home_branch_id;
@@ -4364,11 +4446,22 @@ function renderMonthlyShifts(data, employee) {
     row.fields.forEach((field, index) => {
       field.setAttribute('aria-label', ['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก', 'พัก (นาที)'][index] + ' ' + formatThaiDate(date));
       field.addEventListener('change', updateShiftGrid);
-      element.insertCell().append(field);
+      const label = document.createElement('label');
+      label.append(['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก', 'พัก (นาที)'][index], field);
+      controls.append(label);
     });
   }
-  shiftGrid.replaceChildren(...shiftRows.map(row => row.element));
-  document.getElementById('shift-period-label').textContent = formatThaiDate(data.startDate) + ' ถึง ' + formatThaiDate(data.endDate);
+  const headings = ['จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.', 'อา.'].map(text => {
+    const heading = document.createElement('span');
+    heading.textContent = text;
+    return heading;
+  });
+  const offset = (new Date(data.startDate).getUTCDay() + 6) % 7;
+  shiftGrid.replaceChildren(...headings, ...Array.from({length:offset}, () => document.createElement('span')),
+    ...shiftRows.map(row => row.element));
+  document.getElementById('shift-period-label').textContent = attendancePersonName(employee) + ' · ' +
+    formatThaiDate(data.startDate) + ' ถึง ' + formatThaiDate(data.endDate) +
+    (office ? ' · จันทร์–เสาร์ 07:30–16:30' : ' · เลือกวันในปฏิทินเพื่อจัดกะหรือกำหนดวันหยุด');
   shiftEditor.hidden = false;
   updateShiftGrid();
 }
@@ -4393,10 +4486,19 @@ async function loadShiftAdmin() {
       })),
     ];
     shiftBranches = data.branches;
-    employeeCode.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees.map(item => new Option(
-      [item.branch_name, item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '),
-        item.role === 'MANAGER' ? 'หัวหน้าออฟฟิศ' : '', item.employee_code]
-        .filter(Boolean).join(' · '), item.source + ':' + item.employee_code)));
+    const branch = shiftAdminForm.elements.shiftBranch;
+    const branches = new Map(shiftEmployees.map(item => [item.home_branch_id, displayBranch(item.branch_name)]));
+    branch.replaceChildren(new Option('เลือกสาขา', ''), ...Array.from(branches, ([id, name]) => new Option(name, id)));
+    if (branches.size === 1) branch.value = branches.keys().next().value;
+    branch.onchange = () => {
+      employeeCode.replaceChildren(new Option('เลือกพนักงาน', ''), ...shiftEmployees
+        .filter(item => item.home_branch_id === branch.value).map(item => new Option(
+          [item.nickname || [item.first_name, item.last_name].filter(Boolean).join(' '),
+            item.role === 'MANAGER' ? 'หัวหน้าออฟฟิศ' : '', item.staff_code || (item.source === 'legacy' ? item.employee_code : '')]
+            .filter(Boolean).join(' · '), item.source + ':' + item.employee_code)));
+      employeeCode.disabled = !branch.value;
+    };
+    branch.onchange();
     month.value = data.today.slice(0, 7);
     status.textContent = shiftEmployees.length ? '' : 'ยังไม่มีบัญชีพนักงานที่จัดตารางให้ได้';
   } catch {
@@ -4406,6 +4508,7 @@ async function loadShiftAdmin() {
 async function openShiftMonth() {
   const status = document.getElementById('shift-admin-status');
   const params = new URLSearchParams(new FormData(shiftAdminForm));
+  params.delete('shiftBranch');
   const employee = shiftEmployees.find(item => item.source + ':' + item.employee_code === params.get('employeeCode'));
   if (employee) {
     params.set('employeeCode', employee.employee_code);
@@ -4696,13 +4799,15 @@ async function loadAttendanceCalendar() {
     if (!result.ok) throw new Error();
     const { branches, branch, people, employee, period, periods, daily } = await result.json();
     if (legacy) {
-      filters.legacyMonth.replaceChildren(...periods.map(item => new Option(archivePeriodLabel(item), item.month)));
+      filters.legacyMonth.replaceChildren(...periods.map(item => new Option(
+        new Intl.DateTimeFormat('th-TH-u-ca-buddhist', {month:'long',year:'numeric',timeZone:'UTC'})
+          .format(new Date(item.month + '-01T00:00:00Z')), item.month)));
       filters.legacyMonth.value = period.month;
     } else {
       filters.month.value = period.month;
     }
     periodLabel.textContent = formatThaiDate(period.startDate) + ' ถึง ' + formatThaiDate(period.endDate);
-    filters.branch.replaceChildren(...branches.map(item => new Option(item.branch_name, item.branch_id)));
+    filters.branch.replaceChildren(...branches.map(item => new Option(displayBranch(item.branch_name), item.branch_id)));
     filters.branch.value = branch;
     filters.employee.replaceChildren(new Option('ทุกคน', ''), ...people.map(person =>
       new Option(attendancePersonName(person) + ' · ' + person.employee_code, person.employee_code)));
@@ -5199,7 +5304,7 @@ let staffLoaded = false;
 
 function selectStaffSource() {
   const dataset = staffSource.value === 'legacy' ? legacyStaff : staff;
-  const branches = new Map(dataset.map(person => [staffGroupKey(person.home_branch_id), person.branch_name]));
+  const branches = new Map(dataset.map(person => [staffGroupKey(person.home_branch_id), displayBranch(person.branch_name)]));
   if (branches.has('OFFICE')) branches.set('OFFICE', 'ออฟฟิศ');
   const selected = staffBranch.value;
   staffBranch.replaceChildren(new Option('ทุกสาขา', ''), ...Array.from(branches,
@@ -5222,15 +5327,24 @@ function staffSearchText(value) {
   return String(value ?? '').normalize('NFKC').toLowerCase();
 }
 
+function displayBranch(value) {
+  return String(value ?? '').replace(/^พิคมี(?=\\s|$)/, 'PIKMEE').replace(/^คาโด้?(?=\\s|$)/, 'CADO');
+}
+
 function archiveFieldValue(label, value) {
   if (typeof value !== 'string') return value;
+  if (label === 'สาขา' || label === 'สาขาที่สมัคร') return displayBranch(value);
   if (label === 'เบอร์โทร') {
     const digits = value.replace(/[^0-9+]/g,'').replace(/^[+]66(?=[0-9]{9}$)/,'0');
     if (/^[0-9]{10}$/.test(digits)) return digits.slice(0,3)+'-'+digits.slice(3,6)+'-'+digits.slice(6);
   }
   if (['วันเกิด', 'วันเริ่มงาน', 'วันหมดอายุ'].includes(label) && /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T00:00:00)?$/.test(value)) {
     if (label === 'วันเกิด') {
-      return value.slice(8,10)+'/'+value.slice(5,7)+'/'+(Number(value.slice(0,4))+543)+' พ.ศ.';
+      const date = value.slice(0, 10);
+      const today = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Bangkok'}).format(new Date());
+      const age = Number(today.slice(0,4)) - Number(date.slice(0,4)) - Number(today.slice(5) < date.slice(5));
+      const birthday = date.slice(8,10)+'/'+date.slice(5,7)+'/'+(Number(date.slice(0,4))+543)+' พ.ศ.';
+      return age >= 0 && Number.isFinite(Date.parse(date)) ? birthday + ' · ' + age + ' ปี' : birthday;
     }
     return formatThaiDate(value.slice(0, 10));
   }
@@ -5508,7 +5622,7 @@ function renderStaffList() {
   for (const person of visible) {
     const row = document.createElement('li');
     const key = staffGroupKey(person.home_branch_id);
-    if (!groups.has(key)) groups.set(key, { name: key === 'OFFICE' ? 'ออฟฟิศ' : person.branch_name, people: [] });
+    if (!groups.has(key)) groups.set(key, { name: key === 'OFFICE' ? 'ออฟฟิศ' : displayBranch(person.branch_name), people: [] });
     groups.get(key).people.push(row);
     const name = [person.first_name, person.last_name].filter(Boolean).join(' ');
     const profile = document.createElement('details');
@@ -5777,7 +5891,8 @@ function checkoutRequestCard(row, decide) {
   card.className = 'card';
   const name = row.nickname || [row.first_name, row.last_name].filter(Boolean).join(' ') || row.employee_code;
   const title = document.createElement('h3');
-  title.textContent = name + (name === row.employee_code ? '' : ' · ' + row.employee_code);
+  const code = row.employee_code.startsWith('TEST-APP-') ? '' : row.employee_code;
+  title.textContent = [name.startsWith('TEST-APP-') ? 'พนักงาน' : name, code !== name ? code : ''].filter(Boolean).join(' · ');
   const states = { PENDING: 'รอตรวจ', APPROVED: 'อนุมัติแล้ว', REJECTED: 'ปฏิเสธแล้ว' };
   const correction = Boolean(row.adjustment_id);
   const fields = [['สถานะ', states[row.decision]], ['สาขา', row.branch_name]];
@@ -5813,24 +5928,6 @@ function checkoutRequestCard(row, decide) {
   return card;
 }
 
-const checkoutDemo = {
-  employee_code: 'DEMO-01', nickname: 'พนักงานตัวอย่าง', branch_name: 'สาขาตัวอย่าง',
-  adjustment_id: 'demo', source: 'legacy', work_date: '2026-12-08',
-  check_in_at: '2026-12-08T03:00:00Z', check_out_at: '2026-12-08T12:30:00Z',
-  reason: 'เริ่มงานก่อนมีบัญชีลงเวลา', decision: 'PENDING',
-};
-function renderCheckoutDemo(decision = 'PENDING') {
-  const target = document.getElementById('checkout-demo-card');
-  target.replaceChildren(checkoutRequestCard({ ...checkoutDemo, decision }, next => renderCheckoutDemo(next)));
-  if (decision !== 'PENDING') {
-    const reset = document.createElement('button');
-    reset.type = 'button';
-    reset.textContent = 'ทดลองใหม่';
-    reset.onclick = () => renderCheckoutDemo();
-    target.append(reset);
-  }
-}
-
 async function loadCheckoutReview() {
   const result = await fetch('/api/staging/attendance-adjustments', { headers: requestHeaders() });
   if (!result.ok) throw new Error();
@@ -5855,7 +5952,8 @@ async function loadCheckoutReview() {
   const feedback = document.getElementById('checkout-review-status');
   review.hidden = false;
   const combined = [...requests, ...oldRequests];
-  reviewList.replaceChildren(...combined.map(row => checkoutRequestCard(row, async (decision, label, actions) => {
+  const pending = combined.filter(row => row.decision === 'PENDING');
+  reviewList.replaceChildren(...pending.map(row => checkoutRequestCard(row, async (decision, label, actions) => {
     if (!window.confirm(label + 'นี้?')) return;
     const controls = [...actions.querySelectorAll('button')];
     controls.forEach(control => { control.disabled = true; });
@@ -5871,9 +5969,11 @@ async function loadCheckoutReview() {
       controls.forEach(control => { control.disabled = false; });
     }
   })));
-  if (!combined.length) reviewList.textContent = 'ยังไม่มีคำขอจริง';
-  document.getElementById('checkout-demo').hidden = !canReview;
-  if (canReview) renderCheckoutDemo();
+    if (!pending.length) reviewList.textContent = 'ไม่มีคำขอใหม่';
+  const history = document.getElementById('checkout-history-list');
+  const decided = combined.filter(row => row.decision !== 'PENDING');
+  history.replaceChildren(...decided.map(row => checkoutRequestCard(row)));
+  if (!decided.length) history.textContent = 'ยังไม่มีประวัติคำขอ';
 }
 const adjustmentForm = document.getElementById('attendance-adjustment-form');
 adjustmentForm.addEventListener('submit', async event => {

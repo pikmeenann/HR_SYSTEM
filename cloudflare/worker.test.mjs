@@ -639,9 +639,10 @@ test('staging attendance persists exactly one event per action and recovers retr
     { year:2026, leave_type:'VACATION', granted_days:5, used_days:0 });
 
   db.exec(readFileSync(new URL('./migrations/0014_staff_finances.sql', import.meta.url), 'utf8'));
-  const advanceEntry = {source:'staging', employeeCode:'TEST-001', amount:'245.75'};
-  const advance = {type:'advance', date:'2026-12-21', batchId:'12345678-1234-1234-1234-123456789012', entries:[advanceEntry]};
-  assert.equal((await api('staff-finances', 'manager-token', advance)).status, 400);
+  const advanceEntry = {source:'staging', employeeCode:'TEST-RETAIL', amount:'245.75'};
+  const advance = {type:'advance', date:'2026-12-16', batchId:'12345678-1234-1234-1234-123456789012', entries:[advanceEntry]};
+  assert.equal((await api('staff-finances', 'owner-token', {...advance, date:'2026-12-21'})).status, 400);
+  assert.equal((await api('staff-finances', 'owner-token', {...advance, entries:[{...advanceEntry, employeeCode:'TEST-001'}]})).status, 400);
   const cash = await api('staff-finances', 'owner-token', advance);
   assert.equal(cash.status, 201, await cash.text());
   assert.equal((await api('staff-finances', 'owner-token', advance)).status, 201);
@@ -649,8 +650,8 @@ test('staging attendance persists exactly one event per action and recovers retr
   const expense = {...advance, batchId:crypto.randomUUID(), type:'expense', category:'other'};
   assert.equal((await api('staff-finances', 'owner-token', expense)).status, 400);
   assert.equal((await api('staff-finances', 'owner-token', {...expense, note:'อุปกรณ์'})).status, 201);
-  const finance = await (await api('staff-finances?date=2026-12-21', 'owner-token')).json();
-  assert.deepEqual(finance.totals.find(group => group.group === 'office').sums,
+  const finance = await (await api('staff-finances?date=2026-12-16', 'owner-token')).json();
+  assert.deepEqual(finance.totals.find(group => group.group === 'retail').sums,
     [{source:'staging', people:1, amount_satang:24575}]);
 
   const officeLeadResponse = await api('registration','office-lead-token',{
