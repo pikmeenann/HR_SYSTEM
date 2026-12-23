@@ -2754,6 +2754,8 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .shift-date[data-off]:not([data-holiday]) { background:#eeedf7; border-color:#d8d3ea; }
   .shift-date[aria-pressed="true"] { outline:2px solid #368269; outline-offset:-2px; }
   .shift-date[data-changed] { box-shadow:inset 0 -4px #72a879; }
+  .shift-date[data-warning] { background:#fff0d5; border-color:#d79943; color:#683d10; }
+  .shift-date[data-warning] .shift-date-warning { font-weight:700; font-size:.65rem; line-height:1.25; }
   .shift-day-editor { grid-column:1 / -1; background:#f5f9f6; border:1px solid #d8e9e1; border-radius:16px; padding:14px; margin:4px 0; }
   .shift-day-editor h3 { margin:0 0 6px; }
   .shift-duration { margin:8px 0 0; padding:8px 10px; border-radius:10px; background:#e8f4eb; color:#274a34; }
@@ -4406,6 +4408,14 @@ function shiftDuration(startTime, endTime, breakMinutes = 60) {
   const minutes = value => Number(value.slice(0,2)) * 60 + Number(value.slice(3));
   return (minutes(endTime) - minutes(startTime) + 1440) % 1440 - breakMinutes;
 }
+function showShiftDayWarning(row, net) {
+  const message = net === null || net >= 480 ? '' : net > 0 ? 'ไม่ครบ 8 ชม.' : 'ตรวจเวลา';
+  row.warning.textContent = message;
+  row.warning.hidden = !message;
+  row.element.toggleAttribute('data-warning', Boolean(message));
+  row.element.setAttribute('aria-label', [row.dateLabel, message].filter(Boolean).join(' · '));
+}
+
 function updateShiftGrid() {
   let count = 0;
   for (const row of shiftRows) {
@@ -4420,6 +4430,7 @@ function updateShiftGrid() {
     const net = shiftDuration(startTime, endTime, breakMinutes);
     row.state.textContent = kind === 'off' ? 'หยุด' : kind === 'shift' && net !== null ?
       startTime + '–' + endTime : row.element.hasAttribute('data-holiday') ? 'นักขัตฯ' : '—';
+    showShiftDayWarning(row, kind === 'shift' ? net : null);
     row.duration.hidden = kind !== 'shift';
     row.duration.toggleAttribute('data-warning', net !== null && net < 480);
     row.duration.textContent = net === null ? 'พัก 60 นาที · เลือกเวลาเข้าและเวลาออก' :
@@ -4455,17 +4466,21 @@ function renderMonthlyShifts(data, employee) {
     const element = document.createElement('button');
     element.type = 'button';
     element.className = 'shift-date';
-    element.setAttribute('aria-label', formatThaiDate(date) + (holiday ? ' วันหยุดนักขัตฤกษ์' : ''));
+    const dateLabel = formatThaiDate(date) + (holiday ? ' วันหยุดนักขัตฤกษ์' : '');
+    element.setAttribute('aria-label', dateLabel);
     element.setAttribute('aria-pressed', 'false');
     const weekday = new Date(date).getUTCDay();
     element.toggleAttribute('data-weekend', weekday === 0 || weekday === 6);
     element.toggleAttribute('data-holiday', holiday);
     const state = document.createElement('small');
     state.textContent = holiday ? 'นักขัตฯ' : office ? (officeWorkday ? 'ทำงาน' : 'หยุด') : '—';
-    element.append(String(Number(date.slice(8))), state);
+    const warning = document.createElement('small');
+    warning.className = 'shift-date-warning';
+    warning.hidden = true;
+    element.append(String(Number(date.slice(8))), state, warning);
     const selected = document.createElement('input');
     selected.type = 'checkbox';
-    const row = { date, id:saved[0]?.shift_id ?? null, element, selected, state };
+    const row = { date, dateLabel, id:saved[0]?.shift_id ?? null, element, selected, state, warning };
     shiftRows.push(row);
     const heading = document.createElement('h3');
     heading.textContent = formatThaiDate(date) + (holiday ? ' · วันหยุดนักขัตฤกษ์' : '');
@@ -4482,7 +4497,11 @@ function renderMonthlyShifts(data, employee) {
       controls.textContent = saved.length ? saved.map(shift => shift.kind === 'off' ? 'วันหยุด' :
         shiftClock.format(shift.starts_at * 1000) + '–' + shiftClock.format(shift.ends_at * 1000)).join(' / ') :
         officeWorkday ? '07:30–16:30 · พัก 60 นาที' : 'วันหยุด';
-      if (saved.length) state.textContent = saved.every(shift => shift.kind === 'off') ? 'หยุด' : 'มีกะ';
+      const worked = saved.filter(shift => shift.kind === 'shift');
+      if (saved.length) state.textContent = worked.length ? 'มีกะ' : 'หยุด';
+      const net = worked.length ? worked.reduce((total, shift) =>
+        total + (shift.ends_at - shift.starts_at) / 60 - shift.break_minutes, 0) : null;
+      showShiftDayWarning(row, net);
       continue;
     }
     const off = document.createElement('input');
