@@ -2749,7 +2749,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .shift-calendar > span { text-align:center; font-size:.78rem; }
   .shift-date { min-width:0; min-height:66px; padding:5px 1px; color:#254939; border-color:#d8e9e1; background:#edf7f2; font-size:.8rem; }
   .shift-date small { display:block; font-weight:400; font-size:.7rem; }
-  .shift-date[data-weekend] { background:#fff1dc; border-color:#efdabb; }
+  .shift-date[data-weekend] { background:#eaf2fc; border-color:#cbdbef; }
   .shift-date[data-holiday] { background:#fce5ee; border-color:#efc2d4; }
   .shift-date[data-off]:not([data-holiday]) { background:#eeedf7; border-color:#d8d3ea; }
   .shift-date[aria-pressed="true"] { outline:2px solid #368269; outline-offset:-2px; }
@@ -2758,6 +2758,13 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .shift-date[data-warning] .shift-date-warning { font-weight:700; font-size:.65rem; line-height:1.25; }
   .shift-day-editor { grid-column:1 / -1; background:#f5f9f6; border:1px solid #d8e9e1; border-radius:16px; padding:14px; margin:4px 0; }
   .shift-day-editor h3 { margin:0 0 6px; }
+  .shift-legend { display:flex; flex-wrap:wrap; gap:6px 12px; padding:0; margin:12px 0 0; list-style:none; font-size:.8rem; }
+  .shift-legend li { display:flex; align-items:center; gap:5px; }
+  .shift-legend i { width:14px; height:14px; border:1px solid; border-radius:4px; }
+  .shift-legend [data-key="off"] i { background:#eeedf7; border-color:#d8d3ea; }
+  .shift-legend [data-key="holiday"] i { background:#fce5ee; border-color:#efc2d4; }
+  .shift-legend [data-key="warning"] i { background:#fff0d5; border-color:#d79943; }
+  .shift-legend [data-key="weekend"] i { background:#eaf2fc; border-color:#cbdbef; }
   .shift-duration { margin:8px 0 0; padding:8px 10px; border-radius:10px; background:#e8f4eb; color:#274a34; }
   .shift-duration[data-warning] { background:#fff0d5; color:#734508; }
   .shift-date small { overflow-wrap:anywhere; }
@@ -3093,6 +3100,12 @@ function liffPage(env, previewPage = null, previewBranches = []) {
         <label>คัดลอกกะ <span class="shift-copy-select"><select id="shift-copy-from"></select></span></label>
         <button id="shift-copy-apply" type="button">ใช้กับวันที่ติ๊กไว้</button>
       </div>
+      <ul class="shift-legend" aria-label="ความหมายสีในปฏิทิน">
+        <li data-key="off"><i aria-hidden="true"></i>วันหยุด</li>
+        <li data-key="holiday"><i aria-hidden="true"></i>นักขัตฤกษ์</li>
+        <li data-key="warning"><i aria-hidden="true"></i>เตือนเวลางาน</li>
+        <li data-key="weekend"><i aria-hidden="true"></i>เสาร์–อาทิตย์</li>
+      </ul>
       <div id="shift-month-rows" class="shift-calendar"></div>
       <section id="shift-day-editor" class="shift-day-editor" hidden></section>
       <button id="shift-save-month" type="button" disabled>บันทึกและประกาศ</button>
@@ -4499,6 +4512,7 @@ function renderMonthlyShifts(data, employee) {
         officeWorkday ? '07:30–16:30 · พัก 60 นาที' : 'วันหยุด';
       const worked = saved.filter(shift => shift.kind === 'shift');
       if (saved.length) state.textContent = worked.length ? 'มีกะ' : 'หยุด';
+      element.toggleAttribute('data-off', saved.length ? !worked.length : office && !officeWorkday && !holiday);
       const net = worked.length ? worked.reduce((total, shift) =>
         total + (shift.ends_at - shift.starts_at) / 60 - shift.break_minutes, 0) : null;
       showShiftDayWarning(row, net);
