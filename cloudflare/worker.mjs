@@ -3146,10 +3146,52 @@ const welcome = {
     checkAccount: 'LINE ဖြင့် ဝင်ရန်', in: 'အလုပ်ဝင်ချိန်', out: 'အလုပ်ဆင်းချိန်',
   },
 };
+const extraWelcomeMessages = [
+  ['ขอให้วันนี้เริ่มต้นอย่างสดใส ☀️','Here’s to a bright start today ☀️','ຂໍໃຫ້ມື້ນີ້ເລີ່ມຕົ້ນຢ່າງສົດໃສ ☀️','ဒီနေ့ကို လန်းဆန်းစွာ စတင်နိုင်ပါစေ ☀️'],
+  ['ดีใจที่ได้เจอกันอีกนะ 🍊','It’s good to see you again 🍊','ດີໃຈທີ່ໄດ້ພົບກັນອີກ 🍊','ပြန်တွေ့ရတာ ဝမ်းသာပါတယ် 🍊'],
+  ['ขอให้วันนี้มีเรื่องให้ยิ้ม 😊','Hope something makes you smile today 😊','ຂໍໃຫ້ມື້ນີ້ມີເລື່ອງໃຫ້ຍິ້ມ 😊','ဒီနေ့ ပြုံးရမယ့်အခိုက်အတန့် ရှိပါစေ 😊'],
+  ['เริ่มจากเรื่องเล็ก ๆ ก็ได้ ขอให้วันนี้ราบรื่นนะ 🌱','A small start is enough. Hope today goes smoothly 🌱','ເລີ່ມຈາກເລື່ອງນ້ອຍໆກໍໄດ້ ຂໍໃຫ້ມື້ນີ້ລາບລື່ນ 🌱','သေးသေးလေးကနေ စလို့ရပါတယ်။ ဒီနေ့ အဆင်ပြေပါစေ 🌱'],
+  ['ขอบคุณที่เอาใจใส่ในสิ่งที่ทำ 💚','Thank you for the care you put into your work 💚','ຂອບໃຈທີ່ໃສ່ໃຈໃນສິ່ງທີ່ເຮັດ 💚','အလုပ်ကို ဂရုစိုက်ပေးလို့ ကျေးဇူးတင်ပါတယ် 💚'],
+  ['ขอให้เจอแต่คนใจดีวันนี้ 🌷','Hope you meet kind people today 🌷','ຂໍໃຫ້ມື້ນີ້ໄດ້ພົບຄົນໃຈດີ 🌷','ဒီနေ့ စိတ်ထားကောင်းသူတွေနဲ့ ဆုံပါစေ 🌷'],
+  ['วันนี้ขอให้มีเวลาพักดื่มน้ำด้วยนะ 🍋','Hope you get a moment to pause and have some water 🍋','ຂໍໃຫ້ມີເວລາພັກດື່ມນ້ຳແນ່ເດີ 🍋','ဒီနေ့ ခဏနားပြီး ရေသောက်ဖို့ အချိန်ရပါစေ 🍋'],
+  ['ถ้างานเยอะ เราค่อย ๆ ช่วยกันนะ 🤝','If it’s a busy day, we’ll help each other through it 🤝','ຖ້າວຽກຫຼາຍ ພວກເຮົາຄ່ອຍໆຊ່ວຍກັນເດີ 🤝','အလုပ်များရင် အချင်းချင်း ကူညီကြမယ်နော် 🤝'],
+  ['ขอให้ได้กินมื้ออร่อย ๆ วันนี้ 🍓','Hope you get to enjoy a lovely meal today 🍓','ຂໍໃຫ້ມື້ນີ້ໄດ້ກິນອາຫານແຊບໆ 🍓','ဒီနေ့ အရသာရှိတဲ့ အစားအစာ စားရပါစေ 🍓'],
+  ['ทำทีละเรื่องก็เดินหน้าได้แล้ว 🌿','One thing at a time is still progress 🌿','ເຮັດເທື່ອລະຢ່າງກໍກ້າວໜ້າໄດ້ 🌿','တစ်ခုပြီးတစ်ခု လုပ်တာလည်း ရှေ့ဆက်နေတာပါ 🌿'],
+  ['ขอบคุณที่เป็นส่วนหนึ่งของทีมเรา 🍐','Thanks for being part of our team 🍐','ຂອບໃຈທີ່ເປັນສ່ວນໜຶ່ງຂອງທີມເຮົາ 🍐','ကျွန်ုပ်တို့အဖွဲ့မှာ ပါဝင်ပေးလို့ ကျေးဇူးတင်ပါတယ် 🍐'],
+  ['ขอให้วันนี้มีเรื่องดี ๆ มาแบบไม่ทันตั้งตัว ✨','Hope a little good news surprises you today ✨','ຂໍໃຫ້ມື້ນີ້ມີຂ່າວດີມາແບບບໍ່ຄາດຄິດ ✨','ဒီနေ့ မမျှော်လင့်ထားတဲ့ သတင်းကောင်းလေး ရပါစေ ✨'],
+  ['มีอะไรติดขัด ขอให้มีคนช่วยได้ทันนะ 🧡','Hope help is nearby whenever you need it 🧡','ຖ້າພົບບັນຫາ ຂໍໃຫ້ມີຄົນຊ່ວຍທັນເວລາ 🧡','အခက်အခဲရှိရင် အချိန်မီ ကူညီမယ့်သူ ရှိပါစေ 🧡'],
+  ['ขอให้ได้หัวเราะกับเพื่อนร่วมทีมสักครั้งวันนี้ 😄','Hope you share a laugh with a teammate today 😄','ຂໍໃຫ້ໄດ້ຫົວກັບໝູ່ຮ່ວມທີມມື້ນີ້ 😄','ဒီနေ့ အဖွဲ့သားတွေနဲ့ အတူ ရယ်မောရပါစေ 😄'],
+  ['พักสักนิดได้เสมอเมื่อรู้สึกเหนื่อย 🍃','It’s okay to take a breather when you’re tired 🍃','ເມື່ອເມື່ອຍ ພັກຈັກໜ້ອຍໄດ້ເດີ 🍃','ပင်ပန်းရင် ခဏနားလို့ ရပါတယ် 🍃'],
+  ['ขอให้วันนี้มีจังหวะสบาย ๆ ให้หายใจบ้าง 🌤️','Hope there’s a quiet moment to catch your breath today 🌤️','ຂໍໃຫ້ມີເວລາສະບາຍໆໃຫ້ໄດ້ພັກຫາຍໃຈແນ່ 🌤️','ဒီနေ့ စိတ်အေးလက်အေး နားချိန်လေး ရပါစေ 🌤️'],
+  ['ขอให้งานที่ตั้งใจไว้สำเร็จไปทีละอย่าง 🍇','Hope your plans fall into place one by one 🍇','ຂໍໃຫ້ວຽກທີ່ຕັ້ງໃຈໄວ້ສຳເລັດເທື່ອລະຢ່າງ 🍇','စီစဉ်ထားတဲ့ အလုပ်တွေ တစ်ခုပြီးတစ်ခု အောင်မြင်ပါစေ 🍇'],
+  ['ขอบคุณที่ช่วยกันดูแลคนรอบตัว 🌼','Thanks for looking out for the people around you 🌼','ຂອບໃຈທີ່ຊ່ວຍດູແລຄົນອ້ອມຂ້າງ 🌼','ပတ်ဝန်းကျင်က လူတွေကို ဂရုစိုက်ပေးလို့ ကျေးဇူးတင်ပါတယ် 🌼'],
+  ['ขอให้วันนี้ได้ภูมิใจกับงานสักเรื่อง ☀️','Hope you find one thing to feel proud of today ☀️','ຂໍໃຫ້ມື້ນີ້ມີວຽກຈັກຢ່າງທີ່ເຈົ້າພູມໃຈ ☀️','ဒီနေ့ ဂုဏ်ယူရမယ့် အလုပ်တစ်ခု ရှိပါစေ ☀️'],
+  ['ขอให้วันนี้เดินทางสะดวกทั้งไปและกลับ 🏡','Wishing you an easy trip to work and back 🏡','ຂໍໃຫ້ມື້ນີ້ເດີນທາງສະດວກທັງໄປແລະກັບ 🏡','ဒီနေ့ အလုပ်သွားအပြန် လမ်းခရီး အဆင်ပြေပါစေ 🏡'],
+  ['ขอให้ปัญหาที่เจอวันนี้แก้ได้ง่ายกว่าที่คิด 🍍','Hope any bumps today are easier to handle than expected 🍍','ຂໍໃຫ້ບັນຫາມື້ນີ້ແກ້ໄດ້ງ່າຍກວ່າທີ່ຄິດ 🍍','ဒီနေ့ ကြုံရတဲ့ ပြဿနာတွေ ထင်ထားတာထက် လွယ်လွယ်ဖြေရှင်းနိုင်ပါစေ 🍍'],
+  ['ถ้าวันนี้เร่งรีบ ลองหายใจลึก ๆ สักครั้งนะ 🌿','If things feel rushed, take one deep breath 🌿','ຖ້າມື້ນີ້ຮີບຮ້ອນ ລອງຫາຍໃຈເລິກໆຈັກເທື່ອເດີ 🌿','ဒီနေ့ အလျင်လိုနေရင် အသက်ပြင်းပြင်း တစ်ချက်ရှူကြည့်ပါ 🌿'],
+  ['ขอให้ได้เรียนรู้อะไรดี ๆ จากกันวันนี้ 🍎','Hope you get to learn something good from each other 🍎','ຂໍໃຫ້ມື້ນີ້ໄດ້ຮຽນຮູ້ເລື່ອງດີໆຈາກກັນ 🍎','ဒီနေ့ အချင်းချင်းဆီက ကောင်းတဲ့အရာတစ်ခု သင်ယူရပါစေ 🍎'],
+  ['ขอบคุณทุกแรงที่ช่วยให้งานเดินหน้าค่ะ 🥑','Thanks for everything you do to keep things moving 🥑','ຂອບໃຈທຸກແຮງທີ່ຊ່ວຍໃຫ້ວຽກກ້າວໜ້າ 🥑','အလုပ်တွေ ရှေ့ဆက်နိုင်အောင် ကူညီပေးလို့ ကျေးဇူးတင်ပါတယ် 🥑'],
+  ['ขอให้ช่วงพักวันนี้ได้พักจริง ๆ นะ 🍈','Hope your break feels like a real break today 🍈','ຂໍໃຫ້ຊ່ວງພັກມື້ນີ້ໄດ້ພັກແທ້ໆເດີ 🍈','ဒီနေ့ နားချိန်မှာ ကောင်းကောင်း အနားယူရပါစေ 🍈'],
+  ['ขอให้วันนี้ได้ทำงานกับทีมแบบสบายใจ 💛','Hope working together feels easy and comfortable today 💛','ຂໍໃຫ້ມື້ນີ້ເຮັດວຽກກັບທີມຢ່າງສະບາຍໃຈ 💛','ဒီနေ့ အဖွဲ့နဲ့ စိတ်အေးလက်အေး အလုပ်လုပ်ရပါစေ 💛'],
+  ['ขอให้วันทำงานนี้จบลงด้วยเรื่องดี ๆ 🌙','Hope this workday ends on a good note 🌙','ຂໍໃຫ້ມື້ເຮັດວຽກນີ້ສິ້ນສຸດດ້ວຍເລື່ອງດີໆ 🌙','ဒီနေ့ အလုပ်ချိန်ကို ကောင်းမွန်စွာ အဆုံးသတ်နိုင်ပါစေ 🌙'],
+];
+for (const [index, code] of ['th','en','lo','my'].entries()) {
+  welcome[code].messages.push(...extraWelcomeMessages.map(row => row[index]));
+}
 let selectedLanguage;
 try { selectedLanguage = localStorage.getItem('hr-welcome-language'); } catch {}
 let language = Object.hasOwn(welcome, selectedLanguage) ? selectedLanguage : 'th';
-const messageIndex = Math.floor(Math.random() * welcome.th.messages.length);
+const messageIndex = (() => {
+  const key = 'hr-welcome-last-message';
+  const count = welcome.th.messages.length;
+  let last = -1;
+  try { last = Number(localStorage.getItem(key) ?? -1); } catch {}
+  const exclude = Number.isInteger(last) && last >= 0 && last < count;
+  const draw = Math.floor(Math.random() * (count - Number(exclude)));
+  const next = exclude && draw >= last ? draw + 1 : draw;
+  try { localStorage.setItem(key,String(next)); } catch {}
+  return next;
+})();
 let welcomeTeam = 'general';
 
 // Values remain in their original language. Only interface labels are translated.

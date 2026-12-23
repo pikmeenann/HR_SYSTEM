@@ -909,11 +909,12 @@ test('the welcome defaults to Thai and keeps the selected language across the pe
   const formatted = runInNewContext(script + "\ngreetEmployee({ payroll_group: 'office' });\n" +
     "[formatThaiTime('2026-12-08T18:05:00Z'), archiveFieldValue('วันเริ่มงาน', '2026-12-08T00:00:00'), " +
     "archiveFieldValue('วันเวลา', '2026-12-09T01:05:00.123'), staffSearchText('ｅＭＰ００１'), " +
-    "staffFields([['ชื่อ-นามสกุล', 'ชื่อพนักงานตัวอย่าง'], ['ที่อยู่', 'บ้านเลขที่ 123 ถนนสุขุมวิท กรุงเทพมหานคร']], true)];", {
+    "staffFields([['ชื่อ-นามสกุล', 'ชื่อพนักงานตัวอย่าง'], ['ที่อยู่', 'บ้านเลขที่ 123 ถนนสุขุมวิท กรุงเทพมหานคร']], true), " +
+    "Object.values(welcome).map(item => new Set(item.messages).size)];", {
     document: { createElement, getElementById: get, querySelector: get, querySelectorAll: () => [] },
     navigator: { languages: ['lo-LA', 'en'] },
-    Math: { floor: Math.floor, random: () => 0.5 },
-    localStorage: { getItem: () => null, setItem: (...pair) => saved.push(pair) },
+    Math: { floor: Math.floor, random: () => 0 },
+    localStorage: { getItem: key => key === 'hr-welcome-last-message' ? '0' : null, setItem: (...pair) => saved.push(pair) },
   });
   assert.deepEqual(Array.from(formatted).slice(0, 4), [
     'วันพุธ 09/12/2026 01:05 น.', 'วันอังคาร 08/12/2026',
@@ -932,7 +933,8 @@ test('the welcome defaults to Thai and keeps the selected language across the pe
   selector.change();
   assert.match(get('greeting').textContent, /ရုံးအဖွဲ့/);
   assert.match(get('welcome-note').textContent, /အပြုံး/);
-  assert.deepEqual(saved, [['hr-welcome-language', 'my']]);
+  assert.deepEqual(Array.from(formatted[5]), [30,30,30,30]);
+  assert.deepEqual(saved, [['hr-welcome-last-message','1'],['hr-welcome-language', 'my']]);
 });
 
 test('a signed-in LINE owner opens the management menu without an attendance prompt', async () => {
