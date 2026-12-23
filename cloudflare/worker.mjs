@@ -1965,7 +1965,8 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
       }
     }
   }
-  return response({ branches, branch, people, employee, period, periods, daily });
+  const displayedPeople = brand.payroll === 'office' && !legacy ? await addOfficeDisplayCodes(db, people) : people;
+  return response({ branches, branch, people:displayedPeople, employee, period, periods, daily });
 }
 
 const exportPeriodDate = new Intl.DateTimeFormat('th-TH', {
@@ -4710,7 +4711,11 @@ function buildDateGrid(startDate, endDate, label, renderDay) {
 }
 
 function attendancePersonName(person) {
-  return person.nickname || [person.first_name, person.last_name].filter(Boolean).join(' ') || person.employee_code;
+  return person.nickname || [person.first_name, person.last_name].filter(Boolean).join(' ') || attendanceDisplayCode(person) || 'พนักงาน';
+}
+
+function attendanceDisplayCode(person) {
+  return person.staff_code || (person.employee_code.startsWith('TEST-APP-') ? '' : person.employee_code);
 }
 
 function overviewTime(value, legacy) {
@@ -4739,7 +4744,7 @@ function renderPersonCalendars(period, people, daily, legacy) {
     const heading = document.createElement('summary');
     heading.textContent = name;
     const identity = document.createElement('small');
-    identity.textContent = [person.employee_code, person.position, person.branch_name].filter(Boolean).join(' · ');
+    identity.textContent = [attendanceDisplayCode(person), person.position, displayBranch(person.branch_name)].filter(Boolean).join(' · ');
     heading.append(identity);
     const stats = document.createElement('div');
     stats.className = 'attendance-summary-cards';
@@ -4827,7 +4832,7 @@ async function loadAttendanceCalendar() {
     filters.branch.replaceChildren(...branches.map(item => new Option(displayBranch(item.branch_name), item.branch_id)));
     filters.branch.value = branch;
     filters.employee.replaceChildren(new Option('ทุกคน', ''), ...people.map(person =>
-      new Option(attendancePersonName(person) + ' · ' + person.employee_code, person.employee_code)));
+      new Option([attendancePersonName(person), attendanceDisplayCode(person)].filter(Boolean).join(' · '), person.employee_code)));
     filters.employee.value = employee;
     const shown = employee ? people.filter(person => person.employee_code === employee) : people;
     status.textContent = shown.length ? shown.length + ' คน · OT~ คือค่าประมาณจากเวลาเข้าแรกและออกสุดท้าย หักพัก 1 ชม. และเวลาปกติ 8 ชม.'
