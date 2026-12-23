@@ -697,7 +697,7 @@ async function monthlyShifts(request, env, reviewer, operation, subject) {
   const rows = [];
   for (const entry of changes) {
     const { workDate, kind, branchId, expectedId } = entry ?? {};
-    const values = kind === 'clear' ? null : shiftValues(entry ?? {});
+    const values = kind === 'clear' ? null : shiftValues({...entry, breakMinutes:60});
     if (!validLeaveDate(workDate) || workDate < startDate || workDate > endDate || dates.has(workDate) ||
       (expectedId !== null && (typeof expectedId !== 'string' || !expectedId || expectedId.length > 100)) ||
       (kind === 'clear' ? !expectedId : !values || !branches.has(branchId))) {
@@ -2754,7 +2754,11 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .shift-date[data-off]:not([data-holiday]) { background:#eeedf7; border-color:#d8d3ea; }
   .shift-date[aria-pressed="true"] { outline:2px solid #368269; outline-offset:-2px; }
   .shift-date[data-changed] { box-shadow:inset 0 -4px #72a879; }
-  .shift-day-editor { background:#f5f9f6; border-radius:16px; padding:14px; margin-bottom:14px; }
+  .shift-day-editor { grid-column:1 / -1; background:#f5f9f6; border:1px solid #d8e9e1; border-radius:16px; padding:14px; margin:4px 0; }
+  .shift-day-editor h3 { margin:0 0 6px; }
+  .shift-duration { margin:8px 0 0; padding:8px 10px; border-radius:10px; background:#e8f4eb; color:#274a34; }
+  .shift-duration[data-warning] { background:#fff0d5; color:#734508; }
+  .shift-date small { overflow-wrap:anywhere; }
   .leave-review-details { margin: .4rem 0; }
   .leave-review-details p { margin: .35rem 0; }
   .staff-summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
@@ -4393,8 +4397,14 @@ let shiftContext = null;
 const shiftClock = new Intl.DateTimeFormat('en-GB', { timeZone:'Asia/Bangkok', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
 
 function shiftRowValue(row) {
-  const [kind, branchId, startTime, endTime, time] = row.fields.map(field => field.value);
-  return { workDate:row.date, expectedId:row.id, kind, branchId, startTime, endTime, breakMinutes: time === '' ? null : Number(time) };
+  const [kind, branchId, startTime, endTime] = row.fields.map(field => field.value);
+  return { workDate:row.date, expectedId:row.id, kind, branchId, startTime, endTime, breakMinutes:60 };
+}
+
+function shiftDuration(startTime, endTime, breakMinutes = 60) {
+  if (!startTime || !endTime) return null;
+  const minutes = value => Number(value.slice(0,2)) * 60 + Number(value.slice(3));
+  return (minutes(endTime) - minutes(startTime) + 1440) % 1440 - breakMinutes;
 }
 function updateShiftGrid() {
   let count = 0;
@@ -4403,12 +4413,21 @@ function updateShiftGrid() {
     const kind = row.fields[0].value;
     row.off.checked = kind === 'off';
     row.element.toggleAttribute('data-off', row.off.checked);
-    row.state.textContent = row.element.hasAttribute('data-holiday') ? 'นักขัตฯ' :
-      kind === 'off' ? 'หยุด' : kind === 'shift' ? 'มีกะ' : '—';
-    row.fields[1].disabled = kind === 'clear';
-    for (const field of row.fields.slice(2)) field.disabled = kind !== 'shift';
     const value = shiftRowValue(row);
+    const {startTime, endTime} = value;
     const changed = JSON.stringify(value) !== JSON.stringify(row.original) && (kind !== 'clear' || row.id);
+    const breakMinutes = changed ? 60 : row.savedBreakMinutes;
+    const net = shiftDuration(startTime, endTime, breakMinutes);
+    row.state.textContent = kind === 'off' ? 'หยุด' : kind === 'shift' && net !== null ?
+      startTime + '–' + endTime : row.element.hasAttribute('data-holiday') ? 'นักขัตฯ' : '—';
+    row.duration.hidden = kind !== 'shift';
+    row.duration.toggleAttribute('data-warning', net !== null && net < 480);
+    row.duration.textContent = net === null ? 'พัก 60 นาที · เลือกเวลาเข้าและเวลาออก' :
+      net <= 0 ? 'ตรวจเวลาเข้า–ออกอีกครั้ง กะต้องยาวกว่าเวลาพัก 60 นาที' :
+      'พัก ' + breakMinutes + ' นาที · ทำงานสุทธิ ' + Math.floor(net / 60) + ' ชม. ' + (net % 60) + ' นาที' +
+      (net < 480 ? ' · ยังไม่ครบ 8 ชั่วโมง' : '');
+    row.fields[1].disabled = kind === 'clear';
+    for (const field of row.fields.slice(2)) field.disabled = kind === 'off';
     row.element.toggleAttribute('data-changed', Boolean(changed));
     if (changed) count++;
   }
@@ -4418,7 +4437,6 @@ function updateShiftGrid() {
   const options = shiftRows.filter(row => row.fields && row.fields[0].value !== 'clear').map(row =>
     new Option(formatThaiDate(row.date) + ' · ' + (row.fields[0].value === 'off' ? 'วันหยุด' :
       row.fields[2].value + '–' + row.fields[3].value), row.date));
-  if (shiftContext?.employee.payroll_group === 'office') options.unshift(new Option('กะออฟฟิศ 07:30–16:30', 'office'));
   shiftCopy.replaceChildren(new Option('เลือกกะจากวันที่กรอกไว้', ''), ...options);
   if (options.some(option => option.value === chosen)) shiftCopy.value = chosen;
 }
@@ -4455,7 +4473,9 @@ function renderMonthlyShifts(data, employee) {
     controls.className = 'field-grid';
     element.onclick = () => {
       for (const item of shiftRows) item.element.setAttribute('aria-pressed', String(item === row));
-      editor.replaceChildren(heading, controls);
+      editor.replaceChildren(heading, controls, ...(row.duration ? [row.duration] : []));
+      const lastDateInWeek = shiftRows[Math.min(shiftRows.length - 1, shiftRows.indexOf(row) + (7 - weekday) % 7)];
+      lastDateInWeek.element.after(editor);
       editor.hidden = false;
     };
     if (office || saved.length > 1) {
@@ -4485,25 +4505,29 @@ function renderMonthlyShifts(data, employee) {
     branch.append(...branches.map(item => new Option(item.name, item.branch_id)));
     branch.value = saved[0]?.branch_id ?? employee.home_branch_id;
     if (!branch.value && branches.length) branch.value = branches[0].branch_id;
-    const timeInputs = ['time','time','number'].map(type => {
+    const timeInputs = ['time','time'].map(type => {
       const input = document.createElement('input');
       input.type = type;
       return input;
     });
-    timeInputs[2].min = '0';
-    timeInputs[2].max = '1439';
+    row.duration = document.createElement('p');
+    row.duration.className = 'shift-duration';
+    row.duration.setAttribute('aria-live', 'polite');
     if (saved[0]?.kind === 'shift') {
       timeInputs[0].value = shiftClock.format(saved[0].starts_at * 1000);
       timeInputs[1].value = shiftClock.format(saved[0].ends_at * 1000);
-      timeInputs[2].value = saved[0].break_minutes;
-    } else timeInputs[2].value = '0';
+    }
+    row.savedBreakMinutes = saved[0]?.kind === 'shift' ? saved[0].break_minutes : 60;
     row.fields = [kind, branch, ...timeInputs];
     row.original = shiftRowValue(row);
     row.fields.forEach((field, index) => {
-      field.setAttribute('aria-label', ['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก', 'พัก (นาที)'][index] + ' ' + formatThaiDate(date));
-      field.addEventListener('change', updateShiftGrid);
+      field.setAttribute('aria-label', ['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก'][index] + ' ' + formatThaiDate(date));
+      field.addEventListener('change', () => {
+        if (index >= 2 && field.value && kind.value === 'clear') kind.value = 'shift';
+        updateShiftGrid();
+      });
       const label = document.createElement('label');
-      label.append(['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก', 'พัก (นาที)'][index], field);
+      label.append(['ประเภท', 'สาขา', 'เวลาเข้า', 'เวลาออก'][index], field);
       controls.append(label);
     });
   }
@@ -4514,7 +4538,7 @@ function renderMonthlyShifts(data, employee) {
   });
   const offset = (new Date(data.startDate).getUTCDay() + 6) % 7;
   shiftGrid.replaceChildren(...headings, ...Array.from({length:offset}, () => document.createElement('span')),
-    ...shiftRows.map(row => row.element));
+    ...shiftRows.map(row => row.element), editor);
   document.getElementById('shift-period-label').textContent = attendancePersonName(employee) + ' · ' +
     formatThaiDate(data.startDate) + ' ถึง ' + formatThaiDate(data.endDate) +
     (office ? ' · จันทร์–เสาร์ 07:30–16:30' : ' · เลือกวันในปฏิทินเพื่อจัดกะหรือกำหนดวันหยุด');
@@ -4589,7 +4613,7 @@ shiftAdminForm.addEventListener('submit', event => { event.preventDefault(); voi
 document.getElementById('shift-copy-apply').addEventListener('click', () => {
   const status = document.getElementById('shift-admin-status');
   const from = shiftRows.find(row => row.date === shiftCopy.value);
-  const values = shiftCopy.value === 'office' ? ['shift','TEST-OFFICE','07:30','16:30','60'] : from?.fields.map(field => field.value);
+  const values = from?.fields.map(field => field.value);
   const selected = shiftRows.filter(row => row.fields && row.selected.checked && row !== from);
   if (!values || !selected.length) {
     status.textContent = 'เลือกแบบกะและติ๊กอย่างน้อยหนึ่งวันที่จะใส่กะ';
@@ -4603,6 +4627,11 @@ shiftSave.addEventListener('click', async () => {
   if (!shiftContext) return;
   const status = document.getElementById('shift-admin-status');
   const changes = shiftRows.filter(row => row.element.hasAttribute('data-changed')).map(shiftRowValue);
+  const invalid = changes.find(change => change.kind === 'shift' && !(shiftDuration(change.startTime, change.endTime) > 0));
+  if (invalid) {
+    status.textContent = 'ตรวจเวลาเข้า–ออกของวันที่ ' + formatThaiDate(invalid.workDate);
+    return;
+  }
   shiftSave.disabled = true;
   status.textContent = 'กำลังบันทึกตาราง…';
   try {

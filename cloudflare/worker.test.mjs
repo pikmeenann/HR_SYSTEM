@@ -781,7 +781,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0016_legacy_published_shifts.sql',import.meta.url),'utf8'));
   const oldRosterShift = {employeeCode:'LEGACY-2', source:'legacy', month:'2026-12', changes:[
-    {workDate:'2026-12-18',kind:'shift',expectedId:null,branchId:'TEST-P CL',startTime:'10:30',endTime:'21:00',breakMinutes:60},
+    {workDate:'2026-12-18',kind:'shift',expectedId:null,branchId:'TEST-P CL',startTime:'10:30',endTime:'21:00',breakMinutes:30},
   ]};
   const savedLegacy = await api('monthly-shifts','manager-token',oldRosterShift);
   assert.equal(savedLegacy.status,200,await savedLegacy.text());
@@ -789,6 +789,7 @@ test('staging attendance persists exactly one event per action and recovers retr
   assert.equal((await api('monthly-shifts','office-lead-token',oldRosterShift)).status,404);
   const oldRosterSchedule = await (await api('monthly-shifts?source=legacy&employeeCode=LEGACY-2&month=2026-12','manager-token')).json();
   assert.equal(oldRosterSchedule.shifts[0].work_date,'2026-12-18');
+  assert.equal(oldRosterSchedule.shifts[0].break_minutes,60);
   const employeeChange = 'staff-change';
   const date = (await (await api('staff-directory', 'owner-token')).json()).today;
   const branch = 'TEST-P CL';
