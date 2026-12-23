@@ -780,6 +780,9 @@ test('staging attendance persists exactly one event per action and recovers retr
 
   db.exec(readFileSync(new URL('./migrations/0013_staff_changes.sql', import.meta.url), 'utf8'));
   db.exec(readFileSync(new URL('./migrations/0016_legacy_published_shifts.sql',import.meta.url),'utf8'));
+  const publishedBefore = db.prepare('SELECT * FROM published_shifts ORDER BY shift_id').all();
+  db.exec(readFileSync(new URL('./migrations/0025_shift_days_off_use_work_date.sql',import.meta.url),'utf8'));
+  assert.deepEqual(db.prepare('SELECT * FROM published_shifts ORDER BY shift_id').all(), publishedBefore);
   const oldRosterShift = {employeeCode:'LEGACY-2', source:'legacy', month:'2026-12', changes:[
     {workDate:'2026-12-18',kind:'shift',expectedId:null,branchId:'TEST-P CL',startTime:'10:30',endTime:'21:00',breakMinutes:30},
   ]};
@@ -790,6 +793,86 @@ test('staging attendance persists exactly one event per action and recovers retr
   const oldRosterSchedule = await (await api('monthly-shifts?source=legacy&employeeCode=LEGACY-2&month=2026-12','manager-token')).json();
   assert.equal(oldRosterSchedule.shifts[0].work_date,'2026-12-18');
   assert.equal(oldRosterSchedule.shifts[0].break_minutes,60);
+
+  // A copied batch and a later day-off edit must round-trip through SQLite.
+  const dates = ['2026-12-08','2026-12-09','2026-12-10'];
+  const dayOff = '2026-12-11';
+  const overnightRosterShift = {kind:'shift',branchId:'TEST-P CL',startTime:'19:00',endTime:'03:00',breakMinutes:30};
+  const saveRoster = changes => api('monthly-shifts','manager-token',{...oldRosterShift,changes});
+  const reopenRoster = async () => (await api(
+    'monthly-shifts?source=legacy&employeeCode=LEGACY-2&month=2026-12','manager-token')).json();
+  const batch = await saveRoster([
+    ...dates.map(workDate => ({...overnightRosterShift,workDate,expectedId:null})),
+    {kind:'off',branchId:'TEST-P CL',workDate:dayOff,expectedId:null},
+  ]);
+  assert.equal(batch.status,200,await batch.clone().text());
+  assert.deepEqual(await batch.json(),{saved:4});
+  const reopened = await reopenRoster();
+  const copied = reopened.shifts.filter(row => dates.includes(row.work_date));
+  assert.deepEqual(copied.map(row => row.work_date),dates);
+  const { runInNewContext } = await import('node:vm');
+  const rosterPage = await worker.fetch(new Request('https://hr.example/liff/'),{
+    HR_ENVIRONMENT:'staging',HR_LIFF_ID:'1234-test',
+  });
+  const rosterScript = (await rosterPage.text()).match(/<script>([\s\S]+)<\/script>/)[1];
+  const shiftWarning = rosterScript.slice(rosterScript.indexOf('function shiftDuration('),
+    rosterScript.indexOf('function updateShiftGrid('));
+  const renderedWarning = (start, end, pause) => runInNewContext(shiftWarning + `
+    const row = {warning:{},element:{
+      toggleAttribute(name, enabled) { this.highlighted = name === 'data-warning' && enabled; },
+      setAttribute() {},
+    }};
+    const duration = shiftDuration(start, end, pause);
+    showShiftDayWarning(row, duration);
+    ({net:duration,label:row.warning.textContent,highlighted:row.element.highlighted});
+  `,{start,end,pause});
+  const thaiClock = new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Bangkok',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  for (const row of copied) {
+    assert.equal(row.kind,'shift');
+    assert.equal(row.starts_at,Date.parse(row.work_date + 'T19:00:00+07:00') / 1000);
+    assert.equal(row.ends_at - row.starts_at,8 * 3600);
+    assert.equal(row.break_minutes,60);
+    const warning = renderedWarning(thaiClock.format(row.starts_at * 1000),thaiClock.format(row.ends_at * 1000),row.break_minutes);
+    assert.equal(warning.net,420);
+    assert.equal(warning.label,'ไม่ครบ 8 ชม.');
+    assert.equal(warning.highlighted,true);
+  }
+  const offRow = reopened.shifts.find(row => row.work_date === dayOff);
+  assert.equal(offRow.kind,'off');
+  const changeDayOff = await saveRoster([{...overnightRosterShift,endTime:'04:00',workDate:dayOff,expectedId:offRow.shift_id}]);
+  assert.equal(changeDayOff.status,200,await changeDayOff.text());
+  const afterEdit = await reopenRoster();
+  const restored = afterEdit.shifts.find(row => row.work_date === dayOff);
+  assert.equal(restored.kind,'shift');
+  assert.equal(restored.break_minutes,60);
+  assert.equal(restored.ends_at - restored.starts_at,9 * 3600);
+  const restoredWarning = renderedWarning(thaiClock.format(restored.starts_at * 1000),thaiClock.format(restored.ends_at * 1000),restored.break_minutes);
+  assert.equal(restoredWarning.net,480);
+  assert.equal(restoredWarning.highlighted,false);
+  assert.deepEqual(afterEdit.shifts.filter(row => dates.includes(row.work_date)),copied);
+  const actualOverlap = await saveRoster([{...overnightRosterShift,workDate:dayOff,
+    startTime:'02:00',endTime:'11:00',expectedId:restored.shift_id}]);
+  assert.equal(actualOverlap.status,409);
+  assert.deepEqual(await actualOverlap.json(),{error:'shift_overlap'});
+  assert.deepEqual((await reopenRoster()).shifts,afterEdit.shifts);
+
+  // The current HR table uses the same rule. Exercise the reverse insertion order too.
+  const currentRoster = {employeeCode:'TEST-RETAIL',month:'2026-12',changes:[
+    {kind:'off',branchId:'TEST-P CL',workDate:dayOff,expectedId:null},
+    {...overnightRosterShift,workDate:dates.at(-1),expectedId:null},
+  ]};
+  const currentSaved = await api('monthly-shifts','manager-token',currentRoster);
+  assert.equal(currentSaved.status,200,await currentSaved.clone().text());
+  assert.deepEqual(await currentSaved.json(),{saved:2});
+  const currentReopened = await (await api(
+    'monthly-shifts?employeeCode=TEST-RETAIL&month=2026-12','manager-token')).json();
+  assert.deepEqual(currentReopened.shifts.filter(row => [dates.at(-1),dayOff].includes(row.work_date))
+    .map(row => [row.work_date,row.kind,row.break_minutes]),[[dates.at(-1),'shift',60],[dayOff,'off',0]]);
+  const offConflict = await api('publish-shift','manager-token',{
+    ...overnightRosterShift,employeeCode:'TEST-RETAIL',workDate:dayOff,
+  });
+  assert.equal(offConflict.status,409);
+  assert.deepEqual(await offConflict.json(),{error:'shift_overlap'});
   const employeeChange = 'staff-change';
   const date = (await (await api('staff-directory', 'owner-token')).json()).today;
   const branch = 'TEST-P CL';
