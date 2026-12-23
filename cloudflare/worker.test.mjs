@@ -522,6 +522,27 @@ test('staging attendance persists exactly one event per action and recovers retr
   const legacyOffice = await (await api('team-attendance-people?source=legacy&brand=office', 'owner-token')).json();
   assert.equal(legacyOffice.branch, '');
   assert.deepEqual(legacyOffice.people.map(person => person.home_branch_id), ['HQ']);
+  db.exec(`
+    INSERT INTO legacy_archive_Employee_Master VALUES
+      (20,'EMP001','Owner','One',NULL,NULL,NULL,'HQ',NULL,NULL,'OWNER'),
+      (21,'EMP003','Manager','One',NULL,NULL,NULL,'HQ',NULL,NULL,'MANAGER'),
+      (22,'EMP004','Manager','Two',NULL,NULL,NULL,'HQ',NULL,NULL,'MANAGER'),
+      (23,'EMP058','Owner','Two',NULL,NULL,NULL,'HQ',NULL,NULL,'OWNER'),
+      (24,'EMP072','Manager','Three',NULL,NULL,NULL,'HQ',NULL,NULL,'MANAGER');
+    INSERT INTO legacy_archive_Attendance_Log VALUES
+      (20,'EMP003','2026-09-25T00:00:00','2026-09-25T08:00:00','CHECK_IN','HQ',NULL);
+  `);
+  const retailChiefs = 'team-attendance-people?source=legacy&brand=retail-managers&month=2026-10';
+  const chiefReport = await (await api(retailChiefs, 'owner-token')).json();
+  assert.deepEqual(chiefReport.people.map(row => row.employee_code), ['EMP003','EMP004','EMP072']);
+  assert.equal(chiefReport.daily[0].employee_code, 'EMP003');
+  assert.equal((await api(retailChiefs, 'manager-token')).status, 403);
+  const chiefDay = 'team-attendance?source=legacy&brand=retail-managers&date=2026-09-25&employee=EMP003';
+  assert.equal((await api(chiefDay, 'manager-token')).status, 403);
+  assert.equal((await (await api(chiefDay, 'owner-token')).json()).events[0].employee_code, 'EMP003');
+  const privateOffice = await (await api('team-attendance-people?source=legacy&brand=office&month=2026-10', 'owner-token')).json();
+  assert.deepEqual(privateOffice.people.map(row => row.employee_code), ['LEGACY-1']);
+  db.exec("DELETE FROM legacy_archive_Attendance_Log WHERE _source_row=20; DELETE FROM legacy_archive_Employee_Master WHERE _source_row BETWEEN 20 AND 24");
   assert.equal((await api('team-attendance-people?brand=office', 'manager-token')).status, 403);
 
   const adjust = 'attendance-adjustments';

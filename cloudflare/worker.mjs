@@ -1819,6 +1819,9 @@ async function teamAttendance(request, env, reviewer, subject) {
   const employee = searchParams.get('employee') ?? '';
   const brandKey = searchParams.get('brand');
   const brand = Object.hasOwn(attendanceBrands, brandKey) ? attendanceBrands[brandKey] : null;
+  if (brand?.ownerLegacyOnly && (reviewer.role !== 'OWNER' || searchParams.get('source') !== 'legacy')) {
+    return response({ error: 'review_access_required' }, 403);
+  }
   if (group && !['office', 'retail'].includes(group)) return response({ error: 'invalid_payroll_group' }, 400);
   if (group && reviewer.role !== 'OWNER' && group !== reviewer.payroll_group) return response({ error: 'review_access_required' }, 403);
   const parsed = new Date(workDate + 'T00:00:00Z');
@@ -1839,7 +1842,7 @@ async function teamAttendance(request, env, reviewer, subject) {
        LEFT JOIN legacy_archive_Employee_Master e ON e.employee_code=a.employee_code
        WHERE a.date >= ? AND a.date < date(?, '+1 day') ${employee ? 'AND a.employee_code = ?' : ''}
        AND ? IN ('all', ${branchPayroll('e.home_branch_id')}) AND ? IN ('all', ${branchPayroll('a.branch_id')})
-       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
+       ${legacyAttendancePeopleScope(brand, reviewer)}
        ${brand ? 'AND e.home_branch_id ' + brand.legacy : ''}
        ORDER BY COALESCE(b._source_row,2147483647), a.branch_id, a.datetime, a._source_row`
     ).bind(workDate, workDate, ...(employee ? [employee] : []), managementScope(reviewer), managementScope(reviewer)).all();
@@ -1873,11 +1876,21 @@ async function readTeamAttendance(db, reviewer, start, end, group = '', includeO
   return results;
 }
 
+const retailManagerHistory = "e.employee_code IN ('EMP003','EMP004','EMP072')";
+const privateOfficeHistory = "e.employee_code NOT IN ('EMP001','EMP003','EMP004','EMP058','EMP072')";
+
 const attendanceBrands = {
+  'retail-managers': { legacy: "IN ('OFFICE','HQ')", payroll: 'retail', ownerLegacyOnly: true },
   office: { legacy: "IN ('OFFICE','HQ')", staging: "= 'TEST-OFFICE'", payroll: 'office' },
   pikmee: { legacy: "GLOB 'P *'", staging: "GLOB 'TEST-P *'", payroll: 'retail' },
   cado: { legacy: "GLOB 'C *'", staging: "GLOB 'TEST-C *'", payroll: 'retail' },
 };
+
+function legacyAttendancePeopleScope(brand, reviewer) {
+  if (brand?.ownerLegacyOnly) return ' AND ' + retailManagerHistory;
+  const officeFilter = brand === attendanceBrands.office ? ' AND ' + privateOfficeHistory : '';
+  return officeFilter + (reviewer.role === 'OWNER' ? '' : ' AND ' + legacyStaffOnly('e'));
+}
 
 async function teamAttendancePeople(request, env, reviewer, subject) {
   if (!canManageTestStaff(env, reviewer)) return response({ error: 'review_access_required' }, 403);
@@ -1889,13 +1902,16 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   if (!brand || (month !== null && !/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(month))) {
     return response({ error: 'invalid_attendance_filter' }, 400);
   }
-  if (reviewer.role !== 'OWNER' && brand.payroll !== reviewer.payroll_group) return response({ error: 'review_access_required' }, 403);
+  if ((brand.ownerLegacyOnly && (!legacy || reviewer.role !== 'OWNER')) ||
+      (reviewer.role !== 'OWNER' && brand.payroll !== reviewer.payroll_group)) {
+    return response({ error: 'review_access_required' }, 403);
+  }
   if (legacy && !await canReadLegacyTeam(env, reviewer, subject)) {
     return response({ error: 'review_access_required' }, 403);
   }
   const db = env.HR_DB;
   const tables = legacy ? await attendanceReportingTables(db) : null;
-  const { results: branches } = await db.prepare(legacy
+  const { results: branches } = brand.ownerLegacyOnly ? {results:[]} : await db.prepare(legacy
     ? `SELECT branch_id, branch_name FROM legacy_archive_Branches WHERE branch_id ${brand.legacy} ORDER BY _source_row`
     : `SELECT b.branch_id, b.name AS branch_name FROM branches b WHERE b.branch_id ${brand.staging}
        ORDER BY (SELECT min(display_order) FROM registration_options WHERE branch_id=b.branch_id), b.branch_id`).all();
@@ -1903,11 +1919,12 @@ async function teamAttendancePeople(request, env, reviewer, subject) {
   const branch = brandKey === 'office' ? '' :
     branches.find(item => item.branch_id === requestedBranch)?.branch_id ?? branches[0]?.branch_id ?? '';
   const { results: people } = await db.prepare(legacy
-    ? `SELECT e.employee_code, e.first_name, e.last_name, e.nickname, e.position, e.home_branch_id, b.branch_name
+    ? `SELECT e.employee_code, e.first_name, e.last_name, e.nickname, e.position, e.home_branch_id,
+         ${brand.ownerLegacyOnly ? "'หัวหน้าหน้าร้าน' AS branch_name" : 'b.branch_name'}
        FROM legacy_archive_Employee_Master e
        LEFT JOIN legacy_archive_Branches b ON b.branch_id=e.home_branch_id
        WHERE e.home_branch_id ${brand.legacy} AND (? = '' OR e.home_branch_id = ?)
-       ${reviewer.role === 'OWNER' ? '' : 'AND ' + legacyStaffOnly('e')}
+       ${legacyAttendancePeopleScope(brand, reviewer)}
        ORDER BY COALESCE((SELECT min(r.register_datetime) FROM legacy_archive_Employee_Registration r
          WHERE r.employee_code=e.employee_code AND r.register_datetime IS NOT NULL), e.created_at, '9999'),
          e._source_row, e.employee_code`
@@ -3107,6 +3124,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
         <option value="office" hidden disabled>ออฟฟิศ</option>
         <option value="pikmee" selected>พิคมี</option>
         <option value="cado">คาโด้</option>
+        <option value="retail-managers" hidden disabled>หน้าร้าน · หัวหน้า</option>
       </select></label>
       <label id="attendance-branch-field">สาขา <select name="branch"></select></label>
       <label>พนักงาน <select name="employee"><option value="">ทุกคน</option></select></label>
@@ -4848,7 +4866,10 @@ async function loadAttendanceCalendar() {
 function setAttendanceFiltersVisible() {
   const { source, group } = calendarForm.elements;
   const legacy = source.value === 'legacy';
-  document.getElementById('attendance-branch-field').hidden = group.value === 'office';
+  const managers = group.querySelector('option[value="retail-managers"]');
+  if ((!legacy || !group.dataset.owner) && group.value === managers.value) group.value = 'pikmee';
+  managers.hidden = managers.disabled = !legacy || !group.dataset.owner;
+  document.getElementById('attendance-branch-field').hidden = ['office','retail-managers'].includes(group.value);
   document.getElementById('attendance-month').hidden = legacy;
   document.getElementById('attendance-legacy-period').hidden = !legacy;
 }
@@ -5193,6 +5214,7 @@ function renderHrMenu(employee, canManageStaff, canPreviewRoster) {
   const officeExport = exportForm.querySelector('option[value="office"]');
   officeExport.disabled = officeExport.hidden = employee.role !== 'OWNER';
   if (officeExport.disabled) exportForm.elements.group.value = 'retail';
+  calendarForm.elements.group.dataset.owner = employee.role === 'OWNER' ? '1' : '';
   for (const option of calendarForm.elements.group.options) {
     const group = option.value === 'office' ? 'office' : 'retail';
     option.disabled = option.hidden = employee.role !== 'OWNER' && employee.payroll_group !== group;
