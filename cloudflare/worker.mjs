@@ -3731,9 +3731,9 @@ for (const input of document.querySelectorAll('input[type="date"], input[type="d
 const requestHeaders = () => ({Authorization: 'Bearer ' + liff.getIDToken(), 'Content-Type': 'application/json'});
 const managerPages = [
   ['ภาพรวม', [
-    ['ประกาศบริษัท', 'company-notices', 'วันหยุดนักขัตฤกษ์และสิทธิ์การลา · ฉบับร่าง'],
     ['ข้อมูลการเข้างาน', 'team-attendance', 'ปฏิทินและเวลาเข้า–ออกตามสาขา'],
     ['คำขอแก้เวลาเข้า–ออกงาน', 'checkout-review', 'เพิ่มคำขอย้อนหลังและตรวจผลอนุมัติ'],
+    ['ประกาศบริษัท', 'company-notices', 'วันหยุดนักขัตฤกษ์และสิทธิ์การลา · ฉบับร่าง'],
     ['ส่งออกเวลาเข้า–ออก', 'attendance-export', 'Excel รวมทุกสาขาในกลุ่มที่เลือก'],
   ]],
   ['พนักงาน', [
