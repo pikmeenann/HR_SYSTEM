@@ -2708,6 +2708,13 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .admin-table thead th { background: #edf4ee; white-space: nowrap; }
   .admin-table input, .admin-table select { margin: 0; min-width: 4rem; }
   .admin-table input[type="checkbox"] { width: auto; min-width: 0; }
+  #shift-copy-controls { padding:14px; gap:10px; align-items:end; border:1px solid #dcece3; border-radius:18px; background:#f1f8f4; }
+  #shift-copy-controls label { margin:0; min-width:0; color:#254939; font-weight:650; }
+  #shift-copy-from { appearance:none; width:100%; min-width:0; min-height:46px; margin:5px 0 0; padding:9px 34px 9px 12px; border:1px solid #c3d9cd; border-radius:13px; background:#fff; color:#234536; font:inherit; font-weight:400; }
+  .shift-copy-select { position:relative; display:block; }
+  .shift-copy-select::after { content:''; position:absolute; right:15px; top:calc(50% - 2px); width:7px; height:7px; border:solid #3e6b58; border-width:0 2px 2px 0; transform:rotate(45deg); pointer-events:none; }
+  #shift-copy-apply { min-height:46px; border-radius:13px; margin:0; }
+  @media (max-width:540px) { #shift-copy-controls { grid-template-columns:1fr; } }
   .shift-calendar { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:4px; margin:14px 0; }
   .shift-calendar > span { text-align:center; font-size:.78rem; }
   .shift-date { min-width:0; min-height:66px; padding:5px 1px; color:#254939; border-color:#d8e9e1; background:#edf7f2; font-size:.8rem; }
@@ -3047,10 +3054,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
     <div id="shift-month-editor" hidden>
       <p id="shift-period-label"></p>
       <div class="field-grid" id="shift-copy-controls">
-        <label>แบบกะที่จะคัดลอก <select id="shift-copy-from"></select></label>
+        <label>คัดลอกกะ <span class="shift-copy-select"><select id="shift-copy-from"></select></span></label>
         <button id="shift-copy-apply" type="button">ใช้กับวันที่ติ๊กไว้</button>
       </div>
-            <div id="shift-month-rows" class="shift-calendar"></div>
+      <div id="shift-month-rows" class="shift-calendar"></div>
       <section id="shift-day-editor" class="shift-day-editor" hidden></section>
       <button id="shift-save-month" type="button" disabled>บันทึกและประกาศ</button>
     </div>
