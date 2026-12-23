@@ -1,0 +1,19 @@
+name = "hr-for-all"
+main = "worker.mjs"
+compatibility_date = "2026-12-07"
+workers_dev = false
+
+[env.staging]
+name = "hr-for-all-staging"
+workers_dev = true
+
+[env.staging.vars]
+HR_ENVIRONMENT = "staging"
+LINE_LOGIN_CHANNEL_ID = "2010317944"
+HR_LIFF_ID = "2010317944-dVbBVwTA"
+
+[[env.staging.d1_databases]]
+binding = "HR_DB"
+database_name = "hr-for-all-staging"
+database_id = "a001d691-0118-4ef1-9c58-a955caf5288a"
+migrations_dir = "migrations"

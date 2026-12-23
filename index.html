@@ -334,12 +334,21 @@
 
     .leave-status.approved { background: #e4f6df; color: #2f6b2f; }
     .leave-status.rejected { background: #ffe2e2; color: #a33; }
+    .staff-nav:not([hidden]) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin: 16px 0;
+    }
+    .staff-nav .btn { margin: 0; min-height: 48px; font-size: 1rem; }
+    .staff-nav [aria-current="page"] { outline: 2px solid currentColor; outline-offset: -4px; }
   </style>
 </head>
 
 <body>
   <div class="wrap">
 
+    <div id="attendanceFeedback" role="status" aria-live="polite"></div>
     <section id="pageAttendance" class="page active">
       <div class="card" id="attendanceApp">
         <div class="loading">กำลังโหลดข้อมูล...</div>
@@ -396,6 +405,14 @@
       </div>
     </section>
 
+    <nav id="staffNav" class="staff-nav" aria-label="เมนูพนักงาน" hidden>
+      <button type="button" class="btn" data-page="Attendance">ลงเวลา</button>
+      <button type="button" class="btn" data-page="Schedule">ตารางงาน</button>
+      <button type="button" class="btn" data-page="AttendanceHistory">ประวัติเวลางาน</button>
+      <button type="button" class="btn" data-page="Leave">ขอลา</button>
+      <button type="button" class="btn" data-page="LeaveHistory">ประวัติการลา</button>
+      <button type="button" class="btn" data-page="Profile">ข้อมูลของฉัน</button>
+    </nav>
   </div>
 
   <script>
@@ -407,6 +424,17 @@
     let lineUid = '';
     let lineProfile = null;
     let attendanceData = null;
+
+    const staffNav = document.getElementById('staffNav');
+    staffNav.addEventListener('click', async function(event) {
+      const button = event.target.closest('[data-page]');
+      if (!button || window.isSubmitting) return;
+      try {
+        await showPage(button.dataset.page);
+      } catch (err) {
+        showError('attendanceApp', err.message || err);
+      }
+    });
 
     let loadedProfile = false;
     let loadedSchedule = false;
@@ -429,9 +457,8 @@
         lineProfile = await liff.getProfile();
         lineUid = lineProfile.userId;
 
-        await loadAttendanceData();
-
-        openStartPage();   // << เพิ่มบรรทัดนี้
+        staffNav.hidden = false;
+        await openStartPage();
 
       } catch (err) {
         showError('attendanceApp', err.message || err);
@@ -601,7 +628,7 @@ function waitBeforeRetry(attempt) {
         return;
       }
 
-      showPage('Attendance');
+      return showPage('Attendance');
     }
 
     function showPage(name) {
@@ -612,7 +639,14 @@ function waitBeforeRetry(attempt) {
       const target = document.getElementById('page' + name);
       if (target) target.classList.add('active');
 
+      staffNav.querySelectorAll('[data-page]').forEach(function(button) {
+        if (button.dataset.page === name) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+      document.getElementById('attendanceFeedback').hidden = name !== 'Attendance';
       window.scrollTo(0, 0);
+
+      if (name === 'Attendance' && !attendanceData) return loadAttendanceData();
 
       if (name === 'Profile' && !loadedProfile) loadProfile();
       if (name === 'Schedule' && !loadedSchedule) loadSchedule();
@@ -630,8 +664,11 @@ function waitBeforeRetry(attempt) {
         line_uid: lineUid
       });
 
-      attendanceData = res;
+      attendanceData = res.success ? res : null;
       renderAttendance(res);
+      if (res.success && !performance.getEntriesByName('hr-attendance-ready').length) {
+        performance.mark('hr-attendance-ready');
+      }
     }
 
     function renderAttendance(res) {
@@ -688,6 +725,13 @@ function waitBeforeRetry(attempt) {
         return;
       }
 
+      const feedback = document.getElementById('attendanceFeedback');
+      feedback.textContent = '';
+      feedback.className = '';
+      const startedAt = performance.now();
+      const timing = {};
+      let requestSent = false;
+      let saved = false;
       let photoBase64 = '';
 
       try {
@@ -697,6 +741,7 @@ function waitBeforeRetry(attempt) {
         ) {
           photoBase64 =
             await captureFreshPhoto();
+          timing.photoCaptureMs = Math.round(performance.now() - startedAt);
 
           if (!photoBase64) {
             return;
@@ -708,8 +753,9 @@ function waitBeforeRetry(attempt) {
           'กำลังตรวจตำแหน่ง...'
         );
 
-        const gps =
-          await getCurrentLocation();
+        const gpsStartedAt = performance.now();
+        const gps = await getCurrentLocation();
+        timing.gpsMs = Math.round(performance.now() - gpsStartedAt);
 
         showLoading(
           'attendanceApp',
@@ -745,12 +791,18 @@ function waitBeforeRetry(attempt) {
             ''
         };
 
-        let res = await callApi({
-          action:
-            'recordAttendanceAction',
+        async function sendAttendance() {
+          requestSent = true;
+          const requestStartedAt = performance.now();
+          try {
+            return await callApi({ action: 'recordAttendanceAction', data: requestData });
+          } finally {
+            timing.apiWithPhotoMs = (timing.apiWithPhotoMs || 0) +
+              Math.round(performance.now() - requestStartedAt);
+          }
+        }
 
-          data: requestData
-        });
+        let res = await sendAttendance();
 
         /*
          * เซิร์ฟเวอร์พบว่าเวลาไม่ครบ
@@ -818,12 +870,7 @@ function waitBeforeRetry(attempt) {
            * ส่งข้อมูลเดิมซ้ำพร้อมคำยืนยัน
            * ไม่ต้องถ่ายรูปและขอ GPS ใหม่
            */
-          res = await callApi({
-            action:
-              'recordAttendanceAction',
-
-            data: requestData
-          });
+          res = await sendAttendance();
         }
 
         if (!res.success) {
@@ -836,20 +883,24 @@ function waitBeforeRetry(attempt) {
           return;
         }
 
-        alert(
-          res.message ||
-          'บันทึกสำเร็จ'
-        );
-
+        saved = true;
+        timing.savedMs = Math.round(performance.now() - startedAt);
+        feedback.textContent = res.message || 'บันทึกสำเร็จ';
+        feedback.className = 'card';
+        attendanceData = null;
+        loadedAttendanceHistory = false;
         await loadAttendanceData();
 
       } catch (err) {
-        showError(
-          'attendanceApp',
-          err.message || err
-        );
-
+        if (requestSent) attendanceData = null;
+        const message = saved
+          ? 'บันทึกสำเร็จแล้ว แต่โหลดสถานะล่าสุดไม่ได้ กดลองใหม่เพื่อดูสถานะ'
+          : requestSent
+            ? 'ยังยืนยันผลการบันทึกไม่ได้ กดลองใหม่เพื่อดูสถานะล่าสุดก่อนลงเวลาอีกครั้ง'
+            : String(err.message || err);
+        showError('attendanceApp', message);
       } finally {
+        if (Object.keys(timing).length) console.info('Attendance timing (ms)', timing);
         window.isSubmitting = false;
       }
     }
@@ -2537,8 +2588,8 @@ async function submitRegistration() {
 
     function showError(targetId, message) {
       document.getElementById(targetId).innerHTML = `
-        <div class="error">
-          ${message}
+        <div class="error" role="alert">
+          ${staffEscape(message)}
           <br><br>
           <button class="btn" onclick="location.reload()">ลองใหม่</button>
         </div>
