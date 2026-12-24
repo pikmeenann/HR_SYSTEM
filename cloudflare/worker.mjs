@@ -1607,6 +1607,7 @@ async function staffFinances(request, env, viewer, subject, operation) {
   const db = env.HR_DB;
   const available = !!await db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='staff_finances'").first();
   if (saving && !available) return response({ error:'finance_unavailable' }, 503);
+  const plansAvailable = available && !!await db.prepare("SELECT 1 FROM pragma_table_info('staff_finances') WHERE name='first_deduction_month'").first();
   const directory = await (await staffDirectory(env, viewer, subject)).json();
   const people = [...directory.legacyEmployees.filter(person => person.active).map(person => ({...person, source:'legacy'})),
     ...directory.employees.filter(person => person.active && person.role === 'STAFF').map(person => ({...person, source:'staging'}))]
@@ -1634,7 +1635,20 @@ async function staffFinances(request, env, viewer, subject, operation) {
       " GROUP BY source, employee_code"
     ).bind(managementScope(viewer), Number(legacyAllowed), today, today, today).all()).results : [];
     const visible = new Set(people.map(person => person.source + ':' + person.employee_code));
-    return response({ available, today, people, totals,
+    const due = [];
+    if (plansAvailable && type === 'advance' && periods.length) {
+      const closingMonth = periods[0].endDate.slice(0,7);
+      const monthIndex = value => Number(value.slice(0,4)) * 12 + Number(value.slice(5,7));
+      const plans = await db.prepare(`SELECT source,employee_code,amount_satang,installment_satang,first_deduction_month
+        FROM staff_finances WHERE entry_type='advance' AND payroll_group='retail'
+         AND first_deduction_month<=? AND (source='staging' OR ?=1)`).bind(closingMonth,Number(legacyAllowed)).all();
+      for (const plan of plans.results) {
+        if (!visible.has(plan.source + ':' + plan.employee_code)) continue;
+        const remainder = plan.amount_satang - (monthIndex(closingMonth) - monthIndex(plan.first_deduction_month)) * plan.installment_satang;
+        if (remainder > 0) due.push({...plan, due_satang:Math.min(remainder, plan.installment_satang)});
+      }
+    }
+    return response({ available, plansAvailable, today, people, totals, due,
       balances: balances.filter(row => visible.has(row.source + ':' + row.employee_code)) });
   }
   const note = typeof data.note === 'string' ? data.note.trim() : '';
@@ -1646,22 +1660,34 @@ async function staffFinances(request, env, viewer, subject, operation) {
   const seen = new Set();
   const rows = [];
   for (const entry of entries) {
-    const { source, employeeCode, amount } = entry ?? {};
+    const { source, employeeCode, amount, installment, firstMonth } = entry ?? {};
     const key = source + ':' + employeeCode;
     const person = targets.get(key);
     const amountParts = typeof amount === 'string' && /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(amount);
     const satang = amountParts && Number(amountParts[1]) * 100 + Number((amountParts[2] ?? '').padEnd(2, '0'));
     if (!person || (type === 'advance' && (person.payroll_group !== 'retail' || date.slice(8) !== '16')) ||
       seen.has(key) || !satang || satang > 1000000000) return response({ error:'invalid_finance_entry' }, 400);
+    let installmentSatang = null;
+    const hasPlan = installment != null || firstMonth != null;
+    if (hasPlan) {
+      if (!plansAvailable) return response({error:'advance_plan_unavailable'},503);
+      const parts = typeof installment === 'string' && /^(0|[1-9]\d{0,7})(?:\.(\d{1,2}))?$/.exec(installment);
+      installmentSatang = parts && Number(parts[1]) * 100 + Number((parts[2] ?? '').padEnd(2,'0'));
+      if (type !== 'advance' || !installmentSatang || installmentSatang > satang ||
+        typeof firstMonth !== 'string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(firstMonth) ||
+        firstMonth < payrollWindow('retail',date).endDate.slice(0,7)) return response({error:'invalid_advance_plan'},400);
+    }
     seen.add(key);
-    rows.push({ id:crypto.randomUUID(), source, employeeCode, group:person.payroll_group, branch:person.branch_id, satang });
+    rows.push({ id:crypto.randomUUID(), source, employeeCode, group:person.payroll_group, branch:person.branch_id, satang,
+      installmentSatang, firstMonth:hasPlan ? firstMonth : null });
   }
   try {
     await db.prepare(`INSERT INTO staff_finances
       (entry_id,source,employee_code,payroll_group,branch_id,entry_type,category,note,work_date,
-       amount_satang,batch_id,recorded_by,recorded_at)
+       amount_satang,batch_id,recorded_by,recorded_at${plansAvailable ? ',installment_satang,first_deduction_month' : ''})
       SELECT json_extract(value,'$.id'),json_extract(value,'$.source'),json_extract(value,'$.employeeCode'),
         json_extract(value,'$.group'),json_extract(value,'$.branch'),?,?,?,?,json_extract(value,'$.satang'),?,?,?
+        ${plansAvailable ? ",json_extract(value,'$.installmentSatang'),json_extract(value,'$.firstMonth')" : ''}
       FROM json_each(?) WHERE true ON CONFLICT(batch_id,source,employee_code) DO NOTHING`)
       .bind(type, type === 'advance' ? 'advance' : category, note || null, date, batchId,
         viewer.employee_code, new Date().toISOString(), JSON.stringify(rows)).run();
@@ -2615,6 +2641,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   #registration [name="option"] optgroup { font-weight:700; color:#175444; }
   #registration [name="option"] optgroup + optgroup { border-top:1px solid #a7c5ac; }
   #profile-back, #profile-edit { width:auto; margin:.5rem .35rem .5rem 0; }
+  #profile-back { display:block; margin:0 0 12px; }
   .profile-metric { display:inline-block; background:#fff1d8; border-radius:12px;
     color:#5a3d2b; padding:.5rem .8rem; margin-bottom:.5rem; font-weight:700; }
   .hint { color: #516450; margin: 4px 0 14px; }
@@ -2645,7 +2672,9 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .clock-actions button { min-height: 56px; }
   .clock-note { margin-top: 10px; font-size: .88rem; }
   [role="status"]:not(:empty) { overflow-wrap: anywhere; }
-  #clock-status:not(:empty) { margin: 10px 0; background: #f2f8ea; border-radius: 12px; padding: 10px; }
+  #clock-status:not(:empty) { margin:10px 0 14px; padding:12px; border:1px solid #c8dbe8; border-radius:12px; background:#edf5fa; color:#214760; }
+  #clock-status[data-result="success"]:not(:empty) { background:#e9f6ed; color:#17452a; border:1px solid #8fbea1; font-weight:700; }
+  #clock-status[data-result="error"]:not(:empty) { background:#fff0ed; color:#792924; border:2px solid #c65a50; font-weight:700; }
   #clock-appreciation:not([hidden]) { padding: .85rem 1rem; border-radius: 14px; background: #fff5df; color: #374d36; }
   #clock-appreciation p { margin: 0; }
   #clock-appreciation p + p { margin-top: .6rem; }
@@ -2730,6 +2759,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   .advance-person { display:grid; grid-template-columns:minmax(0, 1fr) 7rem; gap:.7rem; align-items:center;
     border-bottom:1px solid #e2e7de; padding:.35rem 0; overflow-wrap:anywhere; }
   .advance-person input[type="number"] { min-width:0; width:100%; }
+  .advance-amount-preset + input:not([hidden]) { margin-top:6px; }
   .advance-person input[type="checkbox"] { width:1.2rem; height:1.2rem; accent-color:#356e51; }
   #advance-draft-totals { padding:14px; background:#edf6e9; border-radius:14px; font-weight:700; }
   .admin-table-scroll { overflow-x: auto; margin: .65rem 0; }
@@ -2854,16 +2884,16 @@ function liffPage(env, previewPage = null, previewBranches = []) {
       <button type="button" data-test-action="CHECK_IN">เช็กอิน</button>
       <button type="button" class="checkout" data-test-action="CHECK_OUT">เช็กเอาต์</button>
     </div>
+    <div aria-live="polite" aria-atomic="true">
+      <p id="clock-status"></p>
+      <div id="clock-appreciation" hidden></div>
+    </div>
     <section id="office-break" class="card" hidden>
       <h3>เวลาพักออฟฟิศ</h3>
       <p id="office-break-timer" class="hint"></p>
       <button id="office-break-toggle" class="checkout" type="button">เริ่มพัก</button>
       <p id="office-break-status" role="status"></p>
     </section>
-    <div aria-live="polite" aria-atomic="true">
-      <p id="clock-status"></p>
-      <div id="clock-appreciation" hidden></div>
-    </div>
     <p class="hint clock-note">ระบบบันทึกเวลาเข้า–ออกตามเวลามาตรฐานประเทศไทย (UTC+7) จากเซิร์ฟเวอร์ การตั้งเวลาบนมือถือไม่มีผลต่อเวลาที่บันทึก</p>
     <div id="checkout-reminder" hidden>
       <p>เช็กอินมาอย่างน้อย 11 ชั่วโมงแล้ว ยังทำงานอยู่หรือลืมเช็กเอาต์?</p>
@@ -3001,10 +3031,10 @@ function liffPage(env, previewPage = null, previewBranches = []) {
   </section>
   <div id="my-profile" hidden>
   <section class="card profile-intro">
+    <button id="profile-back" class="checkout" type="button">กลับหน้าลงเวลา</button>
     <div class="profile-topline"><div><h2>ข้อมูลของฉัน</h2><p>🎄 เก็บข้อมูลของเราให้เป็นปัจจุบัน</p>
       ${profilePreview ? '<p class="hint">ตัวอย่างหน้าพนักงาน · ข้อมูลสมมติทั้งหมด</p>' : ''}
     </div><span class="fruit" aria-hidden="true">🍓❄️</span></div>
-    <button id="profile-back" class="checkout" type="button">กลับหน้าลงเวลา</button>
     <div id="profile-summary"></div>
     <button id="profile-edit" type="button" hidden>ขอแก้ไขข้อมูล</button>
     <form id="profile-form" hidden>
@@ -3138,6 +3168,7 @@ function liffPage(env, previewPage = null, previewBranches = []) {
       <label id="staff-finances-source" hidden>ชุดรายชื่อ <select name="source">
         <option value="legacy">รายชื่อเดิม</option><option value="staging">บัญชี HR for All</option></select></label>
       <div id="advance-period-totals"></div>
+      <div id="advance-due"></div>
       <div id="advance-rows"></div>
       <p id="advance-draft-totals" role="status"></p>
       <button type="submit">บันทึกยอดเบิกพร้อมกัน</button>
@@ -4191,6 +4222,7 @@ const financeLabels = { office:'ออฟฟิศ', pikmee:'พิคมี', c
 const baht = new Intl.NumberFormat('th-TH', { minimumFractionDigits:2, maximumFractionDigits:2 });
 let financeRoster = [];
 let financeReady = false;
+let advancePlansAvailable = false;
 let financeBatches = new Map();
 
 function financePersonName(person) {
@@ -4248,16 +4280,59 @@ function renderAdvanceRows() {
       const selected = document.createElement("input");
       selected.type = "checkbox";
       selected.setAttribute("aria-label", "เลือก " + financePersonName(person));
-      selected.onchange = () => {
-        input.disabled = !selected.checked;
-        advanceDraft();
-      };
       input.dataset.source = person.source;
       input.addEventListener('input', advanceDraft);
       const name = document.createElement("label");
       name.className = "inline-check";
       name.append(selected, financePersonName(person));
-      label.append(name, input);
+      const amountControls = document.createElement('div');
+      const preset = document.createElement('select');
+      preset.className = 'advance-amount-preset';
+      preset.setAttribute('aria-label','เลือกยอดเบิกของ ' + financePersonName(person));
+      preset.append(new Option('เลือกยอด',''),new Option('500 บาท','500'),
+        new Option('1,000 บาท','1000'),new Option('1,500 บาท','1500'),new Option('อื่น ๆ','other'));
+      preset.required = true;
+      preset.disabled = true;
+      input.hidden = true;
+      const refreshAmount = () => {
+        const custom = preset.value === 'other';
+        preset.disabled = input.disabled = !selected.checked;
+        input.hidden = !custom;
+        input.required = custom;
+        input.value = custom ? '' : preset.value;
+        advanceDraft();
+      };
+      const plan = document.createElement('details');
+      plan.hidden = true;
+      const summary = document.createElement('summary');
+      summary.textContent = 'ทยอยหักรายงวด';
+      const installment = document.createElement('input');
+      installment.type = 'number';
+      installment.min = '0.01';
+      installment.step = '0.01';
+      installment.dataset.installment = '';
+      const firstMonth = document.createElement('input');
+      firstMonth.type = 'month';
+      firstMonth.dataset.firstMonth = '';
+      for (const [control,text] of [[installment,'ยอดหักต่องวด'],[firstMonth,'งวดแรก']]) {
+        control.disabled = true;
+        const field = document.createElement('label');
+        field.append(text,control);
+        plan.append(field);
+      }
+      plan.prepend(summary);
+      plan.ontoggle = () => {
+        installment.disabled = firstMonth.disabled = !plan.open || !selected.checked;
+        installment.required = firstMonth.required = plan.open;
+      };
+      selected.onchange = () => {
+        refreshAmount();
+        plan.hidden = !selected.checked || !advancePlansAvailable;
+        installment.disabled = firstMonth.disabled = !plan.open || plan.hidden;
+      };
+      preset.onchange = refreshAmount;
+      amountControls.append(preset,input,plan);
+      label.append(name, amountControls);
       card.append(label);
     }
     cards.push(card);
@@ -4301,6 +4376,20 @@ async function loadStaffFinances(panel, keepDraft = false) {
     form.elements.date.value = isAdvance ? (date || data.today).slice(0,7) : date || data.today;
     financeRoster = data.people;
     if (isAdvance) {
+      advancePlansAvailable = data.plansAvailable;
+      const due = document.getElementById('advance-due');
+      const lines = (data.due ?? []).map(row => {
+        const item = document.createElement('div');
+        const person = financeRoster.find(p => p.source === row.source && p.employee_code === row.employee_code);
+        item.textContent = (person?.name || row.employee_code) + ' · ' + baht.format(row.due_satang / 100) + ' บาท';
+        return item;
+      });
+      due.replaceChildren();
+      if (lines.length) {
+        const heading = document.createElement('h3');
+        heading.textContent = 'ยอดตามแผนหักงวดนี้';
+        due.append(heading,...lines);
+      }
       const hasLegacy = financeRoster.some(person => person.source === 'legacy' && person.payroll_group === 'retail');
       document.getElementById('staff-finances-source').hidden = !hasLegacy;
       if (!keepDraft) {
@@ -4360,6 +4449,10 @@ async function saveStaffFinance(form, panel, body) {
   try {
     const result = await fetch('/api/staging/staff-finances', {method:'POST', headers:requestHeaders(),
       body:JSON.stringify({...body, batchId})});
+    if (result.status === 400 && (await result.clone().json().catch(() => ({}))).error === 'invalid_advance_plan') {
+      status.textContent = 'ตรวจยอดหักต่องวดและงวดแรก ยอดหักต้องไม่เกินยอดเบิก และงวดแรกต้องไม่ก่อนงวดที่เบิก';
+      return;
+    }
     if (result.status === 409) {
       status.textContent = 'มีพนักงานที่บันทึกยอดเบิกไว้แล้วในวันที่เลือก กรุณาตรวจรายการก่อนบันทึกใหม่';
       return;
@@ -4392,7 +4485,15 @@ staffExpenseForm.addEventListener('submit', event => {
 staffAdvanceForm.addEventListener('submit', event => {
   event.preventDefault();
   const date = staffAdvanceForm.elements.date.value + '-16';
-  const entries = advanceDraft().map(input => ({source:input.dataset.source, employeeCode:input.dataset.employeeCode, amount:input.value}));
+  const entries = advanceDraft().map(input => {
+    const plan = input.parentElement.querySelector('details');
+    const entry = {source:input.dataset.source, employeeCode:input.dataset.employeeCode, amount:input.value};
+    if (plan.open && !plan.hidden) {
+      entry.installment = plan.querySelector('[data-installment]').value;
+      entry.firstMonth = plan.querySelector('[data-first-month]').value;
+    }
+    return entry;
+  });
   if (!entries.length) {
     document.getElementById('staff-advances-status').textContent = 'กรอกยอดเบิกอย่างน้อยหนึ่งคน';
     return;
@@ -4538,16 +4639,22 @@ function renderMonthlyShifts(data, employee) {
     branch.append(...branches.map(item => new Option(item.name, item.branch_id)));
     branch.value = saved[0]?.branch_id ?? employee.home_branch_id;
     if (!branch.value && branches.length) branch.value = branches[0].branch_id;
-    const timeInputs = ['time','time'].map(type => {
-      const input = document.createElement('input');
-      input.type = type;
-      return input;
-    });
+    const startInput = document.createElement('select');
+    startInput.append(new Option('เลือกเวลาเข้า', ''));
+    for (let hour = 0; hour < 24; hour++) {
+      const time = String(hour).padStart(2,'0') + ':00';
+      startInput.append(new Option(time,time));
+    }
+    const endInput = document.createElement('input');
+    endInput.type = 'time';
+    const timeInputs = [startInput,endInput];
     row.duration = document.createElement('p');
     row.duration.className = 'shift-duration';
     row.duration.setAttribute('aria-live', 'polite');
     if (saved[0]?.kind === 'shift') {
-      timeInputs[0].value = shiftClock.format(saved[0].starts_at * 1000);
+      const start = shiftClock.format(saved[0].starts_at * 1000);
+      if (!start.endsWith(':00')) startInput.append(new Option(start + ' (เดิม)',start));
+      startInput.value = start;
       timeInputs[1].value = shiftClock.format(saved[0].ends_at * 1000);
     }
     row.savedBreakMinutes = saved[0]?.kind === 'shift' ? saved[0].break_minutes : 60;
@@ -4650,6 +4757,10 @@ document.getElementById('shift-copy-apply').addEventListener('click', () => {
   const selected = shiftRows.filter(row => row.fields && row.selected.checked && row !== from);
   if (!values || !selected.length) {
     status.textContent = 'เลือกแบบกะและติ๊กอย่างน้อยหนึ่งวันที่จะใส่กะ';
+    return;
+  }
+  if (values[0] === 'shift' && !values[2].endsWith(':00')) {
+    status.textContent = 'เลือกเวลาเข้าเป็นชั่วโมงตรงก่อนคัดลอกกะ';
     return;
   }
   for (const row of selected) for (const [index, value] of values.entries()) row.fields[index].value = value;
@@ -6308,6 +6419,9 @@ attendance.addEventListener('click', async event => {
   if (!action) return;
   const status = document.getElementById('clock-status');
   const appreciation = document.getElementById('clock-appreciation');
+  const actionLabel = action === 'CHECK_IN' ? 'เช็กอิน' : 'เช็กเอาต์';
+  status.dataset.result = 'pending';
+  status.textContent = 'กำลังตรวจสอบ' + actionLabel + '…';
   appreciation.hidden = true;
   appreciation.replaceChildren();
   const buttons = attendance.querySelectorAll('button[data-test-action]');
@@ -6318,7 +6432,7 @@ attendance.addEventListener('click', async event => {
       status.textContent = 'กำลังอ่านตำแหน่ง…';
       const location = await (mobileManagerClock ? readManagerLocation() : readLocation(officeClock));
       const selfie = mobileManagerClock ? undefined : await takeFreshSelfie();
-      if (!mobileManagerClock && !selfie) { status.textContent = 'ยกเลิกการลงเวลา'; return; }
+      if (!mobileManagerClock && !selfie) { status.dataset.result = 'error'; status.textContent = 'ยังไม่ได้' + actionLabel + ' · ยกเลิกการถ่ายรูป'; return; }
       payload = { action, key: crypto.randomUUID(), ...location, selfie };
       pending.set(action, payload);
     }
@@ -6335,6 +6449,7 @@ attendance.addEventListener('click', async event => {
       const minutes = data.remaining_minutes % 60;
       if (!window.confirm('ยังไม่ครบ 9 ชั่วโมง เหลือ ' + hours + ' ชม. ' + minutes + ' นาที แน่ใจไหมว่าจะเช็กเอาต์?')) {
         pending.delete(action);
+        status.dataset.result = 'error';
         status.textContent = 'ยังไม่ได้เช็กเอาต์';
         return;
       }
@@ -6343,6 +6458,7 @@ attendance.addEventListener('click', async event => {
       data = await result.json();
     }
     if (result.status < 500 && result.status !== 401) pending.delete(action);
+    status.dataset.result = result.ok && data.event ? 'success' : 'error';
     if (data.event) {
       if (result.ok) {
         latestAttendance.hidden = false;
@@ -6359,7 +6475,7 @@ attendance.addEventListener('click', async event => {
         (mobileManagerClock ? (data.closestBranch ? ' · ใกล้ ' + data.closestBranch : ' · ไม่ระบุตำแหน่งสาขา') : '') :
         action === 'CHECK_IN' && data.event.action === 'CHECK_IN'
           ? 'ยังมีเช็กอินค้างจาก ' + time + ' กรุณาปิดรายการเดิมก่อนเช็กอินใหม่'
-          : label + 'ไว้แล้วเมื่อ ' + time;
+          : 'ไม่ได้บันทึกซ้ำ · ' + label + 'ไว้แล้วเมื่อ ' + time;
       if (result.ok && data.appreciation) {
         const thankYou = document.createElement('p');
         thankYou.textContent = data.appreciation.message;
@@ -6381,10 +6497,11 @@ attendance.addEventListener('click', async event => {
         selfie_required: 'ระบบยังรับรูปไม่สำเร็จ กรุณาถ่ายใหม่',
         line_login_required: 'กรุณาตรวจบัญชี LINE อีกครั้ง',
       };
-      status.textContent = messages[data.error] || 'ยังยืนยันผลไม่ได้ กดปุ่มเดิมเพื่อตรวจรายการอีกครั้ง';
+      status.textContent = 'ยังไม่สำเร็จ · ' + (messages[data.error] || 'ยังยืนยันผลไม่ได้ กดปุ่มเดิมเพื่อตรวจรายการอีกครั้ง');
     }
   } catch (error) {
-    status.textContent = error instanceof TypeError ? 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง' : error.message;
+    status.dataset.result = 'error';
+    status.textContent = 'ยังไม่สำเร็จ · ' + (error instanceof TypeError ? 'เชื่อมต่อไม่ได้ กรุณาลองอีกครั้ง' : error.message);
   } finally {
     buttons.forEach(item => { item.disabled = false; });
   }
@@ -6498,7 +6615,9 @@ if (registrationPreviewMode) {
 } else if (profilePreviewMode) {
   document.getElementById('account-status').hidden = true;
   document.getElementById('welcome').hidden = true;
-  document.getElementById('profile-back').hidden = true;
+  const previewBack = document.getElementById('profile-back');
+  previewBack.textContent = 'กลับหน้า HR';
+  previewBack.onclick = () => window.location.assign('/liff/');
   languageSelect.hidden = true;
   showPersonalInformation(staffPreviewMode);
 } else if (typeof liff !== 'undefined') void checkAccount();
