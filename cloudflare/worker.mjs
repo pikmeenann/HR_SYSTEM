@@ -6371,12 +6371,20 @@ function takeFreshSelfie() {
   });
 }
 
+function preciseLocationHint() {
+  const appleMobile = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  return appleMobile
+    ? 'iPhone: การตั้งค่า → ความเป็นส่วนตัวและความปลอดภัย → บริการหาตำแหน่งที่ตั้ง → Safari Websites หรือ LINE → เปิดตำแหน่งที่ตั้งจริง แล้วลองใหม่'
+    : 'เปิดตำแหน่งแบบแม่นยำให้ LINE หรือเบราว์เซอร์ แล้วลองใหม่ที่จุดลงเวลา';
+}
+
 function readLocation(preferPrecise) {
   if (!navigator.geolocation) {
     return Promise.reject(new Error('เบราว์เซอร์นี้อ่านตำแหน่งไม่ได้ กรุณาเปิดลิงก์ใน LINE บนมือถือ'));
   }
   const messages = {
-    1: 'ระบบถูกปฏิเสธสิทธิ์ตำแหน่ง กรุณาเปิดตำแหน่งบนมือถือและอนุญาตให้ LINE ใช้ตำแหน่งแบบแม่นยำ',
+    1: 'ยังไม่ได้อนุญาตตำแหน่ง · ' + preciseLocationHint(),
     2: 'เครื่องยังระบุตำแหน่งไม่ได้ ลองเปิด Wi-Fi และตำแหน่งแบบแม่นยำ แล้วออกไปจุดที่เปิดโล่ง',
     3: 'รอตำแหน่งนานเกินไป ลองใหม่ใกล้หน้าต่าง หรือใช้ LINE บนมือถือที่สาขา',
   };
@@ -6388,7 +6396,7 @@ function readLocation(preferPrecise) {
         } else if (!enableHighAccuracy) {
           read(true);
         } else {
-          reject(new Error('ตำแหน่งคลาดเคลื่อน ' + Math.ceil(coords.accuracy) + ' เมตร ต้องไม่เกิน 100 เมตร ลองใช้ LINE บนมือถือที่สาขา'));
+          reject(new Error('ตำแหน่งคลาดเคลื่อน ' + Math.ceil(coords.accuracy) + ' เมตร (ต้องไม่เกิน 100 เมตร) · ' + preciseLocationHint()));
         }
       },
       ({code}) => {
@@ -6492,7 +6500,7 @@ attendance.addEventListener('click', async event => {
       const messages = {
         attendance_conflict: action === 'CHECK_IN' ? 'ยังเช็กอินรายการนี้ไม่ได้ กรุณาตรวจรายการล่าสุดก่อน' : 'ยังเช็กเอาต์ไม่ได้ กรุณาเช็กอินก่อน',
         outside_branch: officeClock ? 'GPS อ่านตำแหน่งอยู่นอกรัศมี 50 เมตร ลองเปิดตำแหน่งแบบแม่นยำแล้วลงเวลาใกล้หมุดออฟฟิศ' : 'อยู่นอกรัศมีสาขา กรุณาเข้าใกล้จุดลงเวลาแล้วลองใหม่',
-        gps_accuracy_required: 'ตำแหน่งยังคลาดเคลื่อน กรุณาไปจุดที่เปิดโล่งแล้วลองใหม่',
+        gps_accuracy_required: 'ตำแหน่งยังคลาดเคลื่อน · ' + preciseLocationHint(),
         branch_gps_unavailable: 'ยังไม่ได้ตั้งพิกัดสำหรับสาขานี้',
         selfie_required: 'ระบบยังรับรูปไม่สำเร็จ กรุณาถ่ายใหม่',
         line_login_required: 'กรุณาตรวจบัญชี LINE อีกครั้ง',
